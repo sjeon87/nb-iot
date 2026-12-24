@@ -1,0 +1,45 @@
+build_lib(
+  LIBNAME nb-iot
+  SOURCE_FILES
+    helper/nb-iot-helper.cc
+    model/nb-iot-common.cc
+    model/nb-iot-energy-model.cc
+    model/nb-iot-error-model.cc
+    model/nb-iot-harq.cc
+    model/nb-iot-mac-header.cc
+    model/nb-iot-mac.cc
+    model/nb-iot-net-device.cc
+    model/nb-iot-ntn-model.cc
+    model/nb-iot-phy.cc
+    model/nb-iot-rrc.cc
+    model/nb-iot-spectrum-signal-parameters.cc
+    model/nb-iot-spectrum-value-helper.cc
+  HEADER_FILES
+    helper/nb-iot-helper.h
+    model/nb-iot-common.h
+    model/nb-iot-energy-model.h
+    model/nb-iot-error-model.h
+    model/nb-iot-harq.h
+    model/nb-iot-mac-header.h
+    model/nb-iot-mac.h
+    model/nb-iot-net-device.h
+    model/nb-iot-ntn-model.h
+    model/nb-iot-phy.h
+    model/nb-iot-rrc.h
+    model/nb-iot-spectrum-signal-parameters.h
+    model/nb-iot-spectrum-value-helper.h
+  LIBRARIES_TO_LINK
+    ${libantenna}
+    ${libcore}
+    ${libenergy}
+    ${libinternet}
+    ${libmobility}
+    ${libnetwork}
+    ${libpropagation}
+    ${libspectrum}
+  TEST_SOURCES
+    test/nb-iot-harq-and-energy-test.cc
+    test/nb-iot-ntn-model-test.cc
+    test/nb-iot-system-test.cc
+    test/nb-iot-tables-and-error-test.cc
+)

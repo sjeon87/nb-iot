@@ -1,0 +1,1561 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "nb-iot-phy.h"
+
+#include "nb-iot-spectrum-value-helper.h"
+
+#include "ns3/boolean.h"
+#include "ns3/double.h"
+#include "ns3/enum.h"
+#include "ns3/isotropic-antenna-model.h"
+#include "ns3/log.h"
+#include "ns3/simulator.h"
+#include "ns3/uinteger.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("NbIotPhy");
+
+// ========================================================================= //
+// NbIotPhy
+// ========================================================================= //
+
+NS_OBJECT_ENSURE_REGISTERED(NbIotPhy);
+
+TypeId
+NbIotPhy::GetTypeId()
+{
+    static TypeId tid =
+        TypeId("ns3::NbIotPhy")
+            .SetParent<SpectrumPhy>()
+            .SetGroupName("NbIot")
+            .AddAttribute("DlCenterFrequencyHz",
+                          "Downlink carrier center frequency in Hz (default 925 MHz Band 8).",
+                          DoubleValue(925.0e6),
+                          MakeDoubleAccessor(&NbIotPhy::SetDlCenterFrequencyHz,
+                                             &NbIotPhy::GetDlCenterFrequencyHz),
+                          MakeDoubleChecker<double>(1e6, 100e9))
+            .AddAttribute("UlCenterFrequencyHz",
+                          "Uplink carrier center frequency in Hz (default 880 MHz Band 8).",
+                          DoubleValue(880.0e6),
+                          MakeDoubleAccessor(&NbIotPhy::SetUlCenterFrequencyHz,
+                                             &NbIotPhy::GetUlCenterFrequencyHz),
+                          MakeDoubleChecker<double>(1e6, 100e9))
+            .AddAttribute("TxPowerDbm",
+                          "Total transmit power in dBm.",
+                          DoubleValue(23.0),
+                          MakeDoubleAccessor(&NbIotPhy::SetTxPowerDbm, &NbIotPhy::GetTxPowerDbm),
+                          MakeDoubleChecker<double>(-30.0, 80.0))
+            .AddAttribute("NoiseFigureDb",
+                          "Receiver noise figure in dB.",
+                          DoubleValue(7.0),
+                          MakeDoubleAccessor(&NbIotPhy::SetNoiseFigureDb,
+                                             &NbIotPhy::GetNoiseFigureDb),
+                          MakeDoubleChecker<double>(0.0, 30.0))
+            .AddAttribute("DeploymentMode",
+                          "NB-IoT deployment mode (STANDALONE, GUARD_BAND, IN_BAND).",
+                          EnumValue(NbIotDeploymentMode::STANDALONE),
+                          MakeEnumAccessor<NbIotDeploymentMode>(&NbIotPhy::SetDeploymentMode,
+                                                                &NbIotPhy::GetDeploymentMode),
+                          MakeEnumChecker(NbIotDeploymentMode::STANDALONE,
+                                          "STANDALONE",
+                                          NbIotDeploymentMode::GUARD_BAND,
+                                          "GUARD_BAND",
+                                          NbIotDeploymentMode::IN_BAND,
+                                          "IN_BAND"))
+            .AddTraceSource("PhyState",
+                            "Traced on every PHY state transition (oldState, newState).",
+                            MakeTraceSourceAccessor(&NbIotPhy::m_stateTrace),
+                            "ns3::NbIotPhy::PhyStateTracedCallback")
+            .AddTraceSource("RxTrace",
+                            "Traced on each PHY reception outcome.",
+                            MakeTraceSourceAccessor(&NbIotPhy::m_rxTrace),
+                            "ns3::NbIotPhy::PhyRxTracedCallback");
+    return tid;
+}
+
+NbIotPhy::NbIotPhy()
+    : m_device(nullptr),
+      m_mobility(nullptr),
+      m_rxChannel(nullptr),
+      m_txChannel(nullptr),
+      m_antenna(CreateObject<IsotropicAntennaModel>()),
+      m_rxSpectrumModel(nullptr),
+      m_noisePsd(nullptr),
+      m_errorModel(CreateObject<NbIotErrorModel>()),
+      m_ntnModel(nullptr),
+      m_cellId(1),
+      m_dlCenterFreqHz(925.0e6),
+      m_ulCenterFreqHz(880.0e6),
+      m_txPowerDbm(23.0),
+      m_noiseFigureDb(7.0),
+      m_deploymentMode(NbIotDeploymentMode::STANDALONE),
+      m_state(NbIotPhyState::IDLE),
+      m_nextRxId(1)
+{
+    NS_LOG_FUNCTION(this);
+}
+
+NbIotPhy::~NbIotPhy()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+NbIotPhy::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    for (auto& rx : m_activeRx)
+    {
+        rx.endEvent.Cancel();
+    }
+    m_activeRx.clear();
+    m_device = nullptr;
+    m_mobility = nullptr;
+    m_rxChannel = nullptr;
+    m_txChannel = nullptr;
+    m_antenna = nullptr;
+    m_rxSpectrumModel = nullptr;
+    m_noisePsd = nullptr;
+    m_errorModel = nullptr;
+    m_ntnModel = nullptr;
+    SpectrumPhy::DoDispose();
+}
+
+void
+NbIotPhy::SetDevice(Ptr<NetDevice> d)
+{
+    m_device = d;
+}
+
+Ptr<NetDevice>
+NbIotPhy::GetDevice() const
+{
+    return m_device;
+}
+
+void
+NbIotPhy::SetMobility(Ptr<MobilityModel> m)
+{
+    m_mobility = m;
+}
+
+Ptr<MobilityModel>
+NbIotPhy::GetMobility() const
+{
+    return m_mobility;
+}
+
+void
+NbIotPhy::SetChannel(Ptr<SpectrumChannel> c)
+{
+    m_rxChannel = c;
+}
+
+Ptr<const SpectrumModel>
+NbIotPhy::GetRxSpectrumModel() const
+{
+    return m_rxSpectrumModel;
+}
+
+Ptr<Object>
+NbIotPhy::GetAntenna() const
+{
+    return m_antenna;
+}
+
+void
+NbIotPhy::SetAntenna(Ptr<AntennaModel> antenna)
+{
+    m_antenna = antenna;
+}
+
+void
+NbIotPhy::SetTxChannel(Ptr<SpectrumChannel> txChannel)
+{
+    m_txChannel = txChannel;
+}
+
+Ptr<SpectrumChannel>
+NbIotPhy::GetTxChannel() const
+{
+    return m_txChannel;
+}
+
+Ptr<SpectrumChannel>
+NbIotPhy::GetRxChannel() const
+{
+    return m_rxChannel;
+}
+
+void
+NbIotPhy::SetErrorModel(Ptr<NbIotErrorModel> errorModel)
+{
+    m_errorModel = errorModel;
+}
+
+Ptr<NbIotErrorModel>
+NbIotPhy::GetErrorModel() const
+{
+    return m_errorModel;
+}
+
+void
+NbIotPhy::SetNtnModel(Ptr<NbIotNtnModel> ntnModel)
+{
+    m_ntnModel = ntnModel;
+}
+
+Ptr<NbIotNtnModel>
+NbIotPhy::GetNtnModel() const
+{
+    return m_ntnModel;
+}
+
+void
+NbIotPhy::SetCellId(uint16_t cellId)
+{
+    m_cellId = cellId;
+}
+
+uint16_t
+NbIotPhy::GetCellId() const
+{
+    return m_cellId;
+}
+
+void
+NbIotPhy::SetDlCenterFrequencyHz(double freqHz)
+{
+    m_dlCenterFreqHz = freqHz;
+}
+
+double
+NbIotPhy::GetDlCenterFrequencyHz() const
+{
+    return m_dlCenterFreqHz;
+}
+
+void
+NbIotPhy::SetUlCenterFrequencyHz(double freqHz)
+{
+    m_ulCenterFreqHz = freqHz;
+}
+
+double
+NbIotPhy::GetUlCenterFrequencyHz() const
+{
+    return m_ulCenterFreqHz;
+}
+
+void
+NbIotPhy::SetTxPowerDbm(double txPowerDbm)
+{
+    m_txPowerDbm = txPowerDbm;
+}
+
+double
+NbIotPhy::GetTxPowerDbm() const
+{
+    return m_txPowerDbm;
+}
+
+void
+NbIotPhy::SetNoiseFigureDb(double noiseFigureDb)
+{
+    m_noiseFigureDb = noiseFigureDb;
+    if (m_rxSpectrumModel)
+    {
+        NbIotSubcarrierSpacing scs =
+            (m_rxSpectrumModel->GetNumBands() == NB_IOT_NUM_SUBCARRIERS_3_75KHZ)
+                ? NbIotSubcarrierSpacing::SCS_3_75_KHZ
+                : NbIotSubcarrierSpacing::SCS_15_KHZ;
+        double fc = (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? m_ulCenterFreqHz
+                                                                  : m_dlCenterFreqHz;
+        m_noisePsd =
+            NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(fc, scs, m_noiseFigureDb);
+    }
+}
+
+double
+NbIotPhy::GetNoiseFigureDb() const
+{
+    return m_noiseFigureDb;
+}
+
+void
+NbIotPhy::SetDeploymentMode(NbIotDeploymentMode mode)
+{
+    m_deploymentMode = mode;
+}
+
+NbIotDeploymentMode
+NbIotPhy::GetDeploymentMode() const
+{
+    return m_deploymentMode;
+}
+
+NbIotPhyState
+NbIotPhy::GetState() const
+{
+    return m_state;
+}
+
+void
+NbIotPhy::SetState(NbIotPhyState newState)
+{
+    if (m_state != newState)
+    {
+        NbIotPhyState oldState = m_state;
+        m_state = newState;
+        m_stateTrace(oldState, newState);
+    }
+}
+
+void
+NbIotPhy::UpdateRxSpectrumModel(double rxCenterFreqHz, NbIotSubcarrierSpacing rxScs)
+{
+    m_rxSpectrumModel = NbIotSpectrumValueHelper::GetSpectrumModel(rxCenterFreqHz, rxScs);
+    m_noisePsd = NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(rxCenterFreqHz,
+                                                                           rxScs,
+                                                                           m_noiseFigureDb);
+}
+
+void
+NbIotPhy::MapSignalBandsToRxGrid(NbIotSubcarrierSpacing sigScs,
+                                 uint8_t sigStartTone,
+                                 uint8_t sigNumTones,
+                                 NbIotSubcarrierSpacing rxScs,
+                                 uint8_t& outStartBand,
+                                 uint8_t& outNumBands)
+{
+    if (sigScs == rxScs)
+    {
+        outStartBand = sigStartTone;
+        outNumBands = std::max<uint8_t>(1, sigNumTones);
+        return;
+    }
+    if (sigScs == NbIotSubcarrierSpacing::SCS_15_KHZ &&
+        rxScs == NbIotSubcarrierSpacing::SCS_3_75_KHZ)
+    {
+        outStartBand = static_cast<uint8_t>(std::min<int>(sigStartTone * 4, 47));
+        outNumBands = static_cast<uint8_t>(std::min<int>(std::max<int>(1, sigNumTones) * 4,
+                                                         48 - outStartBand));
+        return;
+    }
+    // 3.75 kHz signal on 15 kHz RX grid
+    outStartBand = static_cast<uint8_t>(std::min<int>(sigStartTone / 4, 11));
+    uint8_t endTone =
+        static_cast<uint8_t>(std::min<int>((sigStartTone + sigNumTones + 3) / 4, 12));
+    outNumBands = std::max<uint8_t>(1, endTone - outStartBand);
+}
+
+double
+NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
+{
+    double interferenceW = 0.0;
+    const uint8_t tStart = target.rxStartBand;
+    const uint8_t tEnd = static_cast<uint8_t>(target.rxStartBand + target.rxNumBands);
+
+    for (const auto& other : m_activeRx)
+    {
+        if (other.rxId == target.rxId || !other.params || !other.params->psd)
+        {
+            continue;
+        }
+        const uint8_t oStart = other.rxStartBand;
+        const uint8_t oEnd = static_cast<uint8_t>(other.rxStartBand + other.rxNumBands);
+        const uint8_t ovStart = std::max(tStart, oStart);
+        const uint8_t ovEnd = std::min(tEnd, oEnd);
+        if (ovStart < ovEnd)
+        {
+            interferenceW += NbIotSpectrumValueHelper::IntegratePowerWatts(other.params->psd,
+                                                                           ovStart,
+                                                                           ovEnd - ovStart);
+        }
+    }
+    return interferenceW;
+}
+
+void
+NbIotPhy::RefreshActiveInterference()
+{
+    for (auto& rx : m_activeRx)
+    {
+        double interfW = ComputeInterferenceWatts(rx);
+        if (interfW > rx.peakInterferenceWatts)
+        {
+            rx.peakInterferenceWatts = interfW;
+        }
+    }
+}
+
+void
+NbIotPhy::RemoveActiveReception(uint64_t rxId)
+{
+    for (auto it = m_activeRx.begin(); it != m_activeRx.end(); ++it)
+    {
+        if (it->rxId == rxId)
+        {
+            m_activeRx.erase(it);
+            return;
+        }
+    }
+}
+
+// ========================================================================= //
+// NbIotEnbPhy
+// ========================================================================= //
+
+NS_OBJECT_ENSURE_REGISTERED(NbIotEnbPhy);
+
+TypeId
+NbIotEnbPhy::GetTypeId()
+{
+    static TypeId tid =
+        TypeId("ns3::NbIotEnbPhy")
+            .SetParent<NbIotPhy>()
+            .SetGroupName("NbIot")
+            .AddConstructor<NbIotEnbPhy>()
+            .AddAttribute("BeaconPeriod",
+                          "Interval between periodic NPBCH/SIB31-NB broadcasts.",
+                          TimeValue(MilliSeconds(500)),
+                          MakeTimeAccessor(&NbIotEnbPhy::m_beaconPeriod),
+                          MakeTimeChecker())
+            .AddAttribute("NprachCaptureEnabled",
+                          "If true, allow capture effect on same-preamble NPRACH collisions.",
+                          BooleanValue(false),
+                          MakeBooleanAccessor(&NbIotEnbPhy::m_nprachCaptureEnabled),
+                          MakeBooleanChecker())
+            .AddTraceSource("NprachCollision",
+                            "Traced when two or more UEs collide on the same NPRACH preamble.",
+                            MakeTraceSourceAccessor(&NbIotEnbPhy::m_nprachCollisionTrace),
+                            "ns3::NbIotEnbPhy::NprachCollisionTracedCallback");
+    return tid;
+}
+
+NbIotEnbPhy::NbIotEnbPhy()
+    : m_beaconPeriod(MilliSeconds(500)),
+      m_nprachCaptureEnabled(false),
+      m_operationStarted(false),
+      m_nprachCollisions(0)
+{
+    NS_LOG_FUNCTION(this);
+    m_txPowerDbm = 43.0;
+    m_noiseFigureDb = 5.0;
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+}
+
+NbIotEnbPhy::~NbIotEnbPhy()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+NbIotEnbPhy::DoInitialize()
+{
+    NS_LOG_FUNCTION(this);
+    StartOperation();
+    NbIotPhy::DoInitialize();
+}
+
+void
+NbIotEnbPhy::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    m_beaconEvent.Cancel();
+    m_nprachRxCb = MakeNullCallback<void, uint64_t, uint32_t, NbIotCoverageLevel, double, double>();
+    m_npuschF1RxCb = MakeNullCallback<void, uint16_t, uint8_t, bool, Ptr<Packet>, bool, double>();
+    m_npuschF2RxCb = MakeNullCallback<void, uint16_t, uint8_t, bool, bool>();
+    m_getUlHarqSinrCb = MakeNullCallback<double, uint16_t, uint8_t, bool>();
+    m_updateUlHarqSinrCb = MakeNullCallback<void, uint16_t, uint8_t, bool, double, bool>();
+    NbIotPhy::DoDispose();
+}
+
+Ptr<MobilityModel>
+NbIotEnbPhy::GetMobility() const
+{
+    // In NTN mode (both Transparent and Regenerative), the RF radiating point on the service
+    // link is the satellite so ThreeGppNTNPropagationLossModel computes satellite-UE geometry.
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && m_ntnModel->GetSatelliteMobility())
+    {
+        return m_ntnModel->GetSatelliteMobility();
+    }
+    return m_mobility;
+}
+
+void
+NbIotEnbPhy::SetUlCenterFrequencyHz(double freqHz)
+{
+    NbIotPhy::SetUlCenterFrequencyHz(freqHz);
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+}
+
+void
+NbIotEnbPhy::StartOperation()
+{
+    if (m_operationStarted)
+    {
+        return;
+    }
+    m_operationStarted = true;
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+    if (m_rxChannel)
+    {
+        m_rxChannel->AddRx(this);
+    }
+
+    // Send an initial beacon shortly after start so UEs measure RSRP and acquire SIB31-NB
+    m_beaconEvent = Simulator::Schedule(MilliSeconds(1), &NbIotEnbPhy::SendBroadcastBeacon, this);
+}
+
+void
+NbIotEnbPhy::ScheduleNextBeacon()
+{
+    if (m_beaconPeriod > Seconds(0))
+    {
+        m_beaconEvent = Simulator::Schedule(m_beaconPeriod, &NbIotEnbPhy::SendBroadcastBeacon, this);
+    }
+}
+
+void
+NbIotEnbPhy::SendBroadcastBeacon()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_txChannel)
+    {
+        ScheduleNextBeacon();
+        return;
+    }
+
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->cellId = m_cellId;
+    params->rnti = 0; // Broadcast
+    params->channelType = NbIotChannelType::NPBCH;
+    params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+    params->startTone = 0;
+    params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    params->repetitions = 1;
+    params->duration = MilliSeconds(1);
+    params->txPhy = this;
+    params->txAntenna = m_antenna;
+    params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+        m_dlCenterFreqHz,
+        NbIotSubcarrierSpacing::SCS_15_KHZ,
+        m_txPowerDbm,
+        0,
+        NB_IOT_NUM_SUBCARRIERS_15KHZ);
+
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled())
+    {
+        params->sib31 = m_ntnModel->GenerateSib31();
+    }
+
+    Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+
+    if (feederDelay > Seconds(0))
+    {
+        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
+    }
+    else
+    {
+        DispatchDlTx(params);
+    }
+
+    ScheduleNextBeacon();
+}
+
+void
+NbIotEnbPhy::SendNpdcch(const NbIotDci& dci, uint16_t repetitions)
+{
+    NS_LOG_FUNCTION(this << dci.rnti << repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    const uint16_t rep = std::max<uint16_t>(1, repetitions);
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->cellId = m_cellId;
+    params->rnti = dci.rnti;
+    params->channelType = NbIotChannelType::NPDCCH;
+    params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+    params->startTone = 0;
+    params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    params->repetitions = rep;
+    params->dci = dci;
+    params->duration = MilliSeconds(static_cast<double>(rep) * NB_IOT_SUBFRAME_MS);
+    params->txPhy = this;
+    params->txAntenna = m_antenna;
+    params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+        m_dlCenterFreqHz,
+        NbIotSubcarrierSpacing::SCS_15_KHZ,
+        m_txPowerDbm,
+        0,
+        NB_IOT_NUM_SUBCARRIERS_15KHZ);
+
+    Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+
+    if (feederDelay > Seconds(0))
+    {
+        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
+    }
+    else
+    {
+        DispatchDlTx(params);
+    }
+}
+
+void
+NbIotEnbPhy::SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet)
+{
+    NS_LOG_FUNCTION(this << dci.rnti << dci.mcs << dci.repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    const double durMs = NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->cellId = m_cellId;
+    params->rnti = dci.rnti;
+    params->channelType = NbIotChannelType::NPDSCH;
+    params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+    params->startTone = 0;
+    params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    params->mcs = dci.mcs;
+    params->resourceIndex = dci.resourceIndex;
+    params->repetitions = std::max<uint16_t>(1, dci.repetitions);
+    params->harqProcessId = dci.harqProcessId;
+    params->ndi = dci.ndi;
+    params->tbsBits = dci.tbsBits;
+    params->dci = dci;
+    params->packet = packet ? packet->Copy() : nullptr;
+    params->duration = MilliSeconds(durMs);
+    params->txPhy = this;
+    params->txAntenna = m_antenna;
+    params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+        m_dlCenterFreqHz,
+        NbIotSubcarrierSpacing::SCS_15_KHZ,
+        m_txPowerDbm,
+        0,
+        NB_IOT_NUM_SUBCARRIERS_15KHZ);
+
+    Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+
+    if (feederDelay > Seconds(0))
+    {
+        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
+    }
+    else
+    {
+        DispatchDlTx(params);
+    }
+}
+
+void
+NbIotEnbPhy::DispatchDlTx(Ptr<NbIotSpectrumSignalParameters> params)
+{
+    NS_LOG_FUNCTION(this << params->channelType << params->rnti);
+    if (!m_txChannel)
+    {
+        return;
+    }
+    SetState(NbIotPhyState::TX);
+    m_txChannel->StartTx(params);
+}
+
+void
+NbIotEnbPhy::StartRx(Ptr<SpectrumSignalParameters> params)
+{
+    NS_LOG_FUNCTION(this);
+    auto nbParams = DynamicCast<NbIotSpectrumSignalParameters>(params);
+    if (!nbParams)
+    {
+        return;
+    }
+
+    // Only process UL channels at eNB
+    if (nbParams->channelType != NbIotChannelType::NPRACH &&
+        nbParams->channelType != NbIotChannelType::NPUSCH_F1 &&
+        nbParams->channelType != NbIotChannelType::NPUSCH_F2)
+    {
+        return;
+    }
+
+    if (nbParams->cellId != 0 && nbParams->cellId != m_cellId)
+    {
+        return;
+    }
+
+    ActiveReception rx;
+    rx.rxId = m_nextRxId++;
+    rx.params = nbParams;
+    rx.startTime = Simulator::Now();
+    rx.endTime = rx.startTime + nbParams->duration;
+    MapSignalBandsToRxGrid(nbParams->scs,
+                           nbParams->startTone,
+                           nbParams->numTones,
+                           NbIotSubcarrierSpacing::SCS_3_75_KHZ,
+                           rx.rxStartBand,
+                           rx.rxNumBands);
+
+    // Detect NPRACH preamble collision if another active NPRACH uses the same preamble index
+    if (nbParams->channelType == NbIotChannelType::NPRACH)
+    {
+        for (auto& existing : m_activeRx)
+        {
+            if (existing.params && existing.params->channelType == NbIotChannelType::NPRACH &&
+                existing.params->preambleId == nbParams->preambleId)
+            {
+                existing.collided = true;
+                rx.collided = true;
+                NS_LOG_INFO("NPRACH preamble collision on cell "
+                            << m_cellId << " preamble " << nbParams->preambleId);
+            }
+        }
+    }
+
+    rx.endEvent = Simulator::Schedule(nbParams->duration, &NbIotEnbPhy::EndRx, this, rx.rxId);
+    m_activeRx.push_back(rx);
+    RefreshActiveInterference();
+}
+
+void
+NbIotEnbPhy::EndRx(uint64_t rxId)
+{
+    NS_LOG_FUNCTION(this << rxId);
+    auto it = std::find_if(m_activeRx.begin(), m_activeRx.end(), [rxId](const ActiveReception& r) {
+        return r.rxId == rxId;
+    });
+    if (it == m_activeRx.end())
+    {
+        return;
+    }
+
+    ActiveReception rx = *it;
+    double interfW = std::max(rx.peakInterferenceWatts, ComputeInterferenceWatts(rx));
+    m_activeRx.erase(it);
+
+    auto p = rx.params;
+    if (!p || !p->psd)
+    {
+        return;
+    }
+
+    // Check NTN visibility (both service link and Transparent feeder link)
+    double beamRolloffDb = p->extraBeamGainDb;
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && p->txMobility)
+    {
+        auto metrics = m_ntnModel->ComputeLinkMetrics(p->txMobility, nullptr, true, m_ulCenterFreqHz);
+        if (!metrics.visible)
+        {
+            NS_LOG_INFO("eNB dropping UL burst: satellite out of visibility (serviceEl="
+                        << metrics.serviceElevationDeg << " deg, feederEl="
+                        << metrics.feederElevationDeg << " deg)");
+            m_rxTrace(m_cellId, p->rnti, p->channelType, -100.0, 1.0, false);
+            return;
+        }
+        beamRolloffDb = m_ntnModel->ComputeBeamRolloffDb(p->txMobility);
+    }
+
+    // Handle NPRACH collision
+    if (p->channelType == NbIotChannelType::NPRACH && rx.collided && !m_nprachCaptureEnabled)
+    {
+        m_nprachCollisions++;
+        m_nprachCollisionTrace(m_cellId, p->preambleId);
+        m_rxTrace(m_cellId, p->rnti, p->channelType, -100.0, 1.0, false);
+        return;
+    }
+
+    double signalW =
+        NbIotSpectrumValueHelper::IntegratePowerWatts(p->psd, rx.rxStartBand, rx.rxNumBands);
+    signalW *= NbIotSpec::DbToLinear(beamRolloffDb);
+    const double noiseW =
+        NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
+    const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
+
+    double priorSinrLin = 0.0;
+    if (p->channelType == NbIotChannelType::NPUSCH_F1 && !m_getUlHarqSinrCb.IsNull())
+    {
+        priorSinrLin = m_getUlHarqSinrCb(p->rnti, p->harqProcessId, p->ndi);
+    }
+
+    double combinedSinrLin = 0.0;
+    const double bler = m_errorModel->ComputeErrorProbability(p->channelType,
+                                                              singleRepSinrLin,
+                                                              p->mcs,
+                                                              p->repetitions,
+                                                              p->scs,
+                                                              p->residualCfoHz,
+                                                              p->residualTimingErrorUs,
+                                                              p->nprachFormat,
+                                                              priorSinrLin,
+                                                              &combinedSinrLin);
+    const bool success = m_errorModel->IsDecodingSuccessful(bler);
+    const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
+
+    if (p->channelType == NbIotChannelType::NPUSCH_F1 && !m_updateUlHarqSinrCb.IsNull())
+    {
+        m_updateUlHarqSinrCb(p->rnti, p->harqProcessId, p->ndi, combinedSinrLin, success);
+    }
+
+    m_rxTrace(m_cellId, p->rnti, p->channelType, combinedSinrDb, bler, success);
+
+    // Apply feeder link delay in Transparent mode before delivering to ground eNB MAC
+    const Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+
+    if (p->channelType == NbIotChannelType::NPRACH)
+    {
+        if (success && !m_nprachRxCb.IsNull())
+        {
+            if (feederDelay > Seconds(0))
+            {
+                Simulator::Schedule(feederDelay,
+                                    &NbIotEnbPhy::DeliverNprachToMac,
+                                    this,
+                                    p->senderImsi,
+                                    p->preambleId,
+                                    p->ceLevel,
+                                    combinedSinrDb,
+                                    p->residualTimingErrorUs);
+            }
+            else
+            {
+                DeliverNprachToMac(p->senderImsi,
+                                   p->preambleId,
+                                   p->ceLevel,
+                                   combinedSinrDb,
+                                   p->residualTimingErrorUs);
+            }
+        }
+    }
+    else if (p->channelType == NbIotChannelType::NPUSCH_F1)
+    {
+        if (!m_npuschF1RxCb.IsNull())
+        {
+            Ptr<Packet> pkt = (success && p->packet) ? p->packet->Copy() : nullptr;
+            if (feederDelay > Seconds(0))
+            {
+                Simulator::Schedule(feederDelay,
+                                    &NbIotEnbPhy::DeliverNpuschF1ToMac,
+                                    this,
+                                    p->rnti,
+                                    p->harqProcessId,
+                                    p->ndi,
+                                    pkt,
+                                    success,
+                                    combinedSinrDb);
+            }
+            else
+            {
+                DeliverNpuschF1ToMac(p->rnti, p->harqProcessId, p->ndi, pkt, success, combinedSinrDb);
+            }
+        }
+    }
+    else if (p->channelType == NbIotChannelType::NPUSCH_F2)
+    {
+        if (!m_npuschF2RxCb.IsNull())
+        {
+            if (feederDelay > Seconds(0))
+            {
+                Simulator::Schedule(feederDelay,
+                                    &NbIotEnbPhy::DeliverNpuschF2ToMac,
+                                    this,
+                                    p->rnti,
+                                    p->harqProcessId,
+                                    p->harqAck,
+                                    success);
+            }
+            else
+            {
+                DeliverNpuschF2ToMac(p->rnti, p->harqProcessId, p->harqAck, success);
+            }
+        }
+    }
+}
+
+void
+NbIotEnbPhy::DeliverNprachToMac(uint64_t imsi,
+                                uint32_t preambleId,
+                                NbIotCoverageLevel ceLevel,
+                                double sinrDb,
+                                double timingErrUs)
+{
+    if (!m_nprachRxCb.IsNull())
+    {
+        m_nprachRxCb(imsi, preambleId, ceLevel, sinrDb, timingErrUs);
+    }
+}
+
+void
+NbIotEnbPhy::DeliverNpuschF1ToMac(uint16_t rnti,
+                                  uint8_t harqId,
+                                  bool ndi,
+                                  Ptr<Packet> packet,
+                                  bool success,
+                                  double sinrDb)
+{
+    if (!m_npuschF1RxCb.IsNull())
+    {
+        m_npuschF1RxCb(rnti, harqId, ndi, packet, success, sinrDb);
+    }
+}
+
+void
+NbIotEnbPhy::DeliverNpuschF2ToMac(uint16_t rnti, uint8_t harqId, bool ack, bool success)
+{
+    if (!m_npuschF2RxCb.IsNull())
+    {
+        m_npuschF2RxCb(rnti, harqId, ack, success);
+    }
+}
+
+void
+NbIotEnbPhy::SetNprachRxCallback(NprachRxCallback cb)
+{
+    m_nprachRxCb = cb;
+}
+
+void
+NbIotEnbPhy::SetNpuschF1RxCallback(NpuschF1RxCallback cb)
+{
+    m_npuschF1RxCb = cb;
+}
+
+void
+NbIotEnbPhy::SetNpuschF2RxCallback(NpuschF2RxCallback cb)
+{
+    m_npuschF2RxCb = cb;
+}
+
+void
+NbIotEnbPhy::SetGetUlHarqPriorSinrCallback(GetUlHarqPriorSinrCallback cb)
+{
+    m_getUlHarqSinrCb = cb;
+}
+
+void
+NbIotEnbPhy::SetUpdateUlHarqSinrCallback(UpdateUlHarqSinrCallback cb)
+{
+    m_updateUlHarqSinrCb = cb;
+}
+
+uint64_t
+NbIotEnbPhy::GetNprachCollisionCount() const
+{
+    return m_nprachCollisions;
+}
+
+// ========================================================================= //
+// NbIotUePhy
+// ========================================================================= //
+
+NS_OBJECT_ENSURE_REGISTERED(NbIotUePhy);
+
+TypeId
+NbIotUePhy::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::NbIotUePhy")
+                            .SetParent<NbIotPhy>()
+                            .SetGroupName("NbIot")
+                            .AddConstructor<NbIotUePhy>();
+    return tid;
+}
+
+NbIotUePhy::NbIotUePhy()
+    : m_imsi(0),
+      m_rnti(0),
+      m_raRnti(0),
+      m_lastRsrpDbm(-100.0),
+      m_lastSinrDb(0.0),
+      m_ntnVisible(true),
+      m_operationStarted(false),
+      m_txEndTime(Seconds(0))
+{
+    NS_LOG_FUNCTION(this);
+    m_txPowerDbm = 23.0; // NB-IoT Power Class 3 (23 dBm)
+    m_noiseFigureDb = 7.0;
+    UpdateRxSpectrumModel(m_dlCenterFreqHz, NbIotSubcarrierSpacing::SCS_15_KHZ);
+}
+
+NbIotUePhy::~NbIotUePhy()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+NbIotUePhy::SetDlCenterFrequencyHz(double freqHz)
+{
+    NbIotPhy::SetDlCenterFrequencyHz(freqHz);
+    UpdateRxSpectrumModel(m_dlCenterFreqHz, NbIotSubcarrierSpacing::SCS_15_KHZ);
+}
+
+void
+NbIotUePhy::StartOperation()
+{
+    if (m_operationStarted)
+    {
+        return;
+    }
+    m_operationStarted = true;
+    UpdateRxSpectrumModel(m_dlCenterFreqHz, NbIotSubcarrierSpacing::SCS_15_KHZ);
+    if (m_rxChannel)
+    {
+        m_rxChannel->AddRx(this);
+    }
+}
+
+void
+NbIotUePhy::DoInitialize()
+{
+    NS_LOG_FUNCTION(this);
+    StartOperation();
+    NbIotPhy::DoInitialize();
+}
+
+void
+NbIotUePhy::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    m_endTxEvent.Cancel();
+    m_endSwitchEvent.Cancel();
+    m_beaconRxCb = MakeNullCallback<void, uint16_t, double, NbIotSib31Ntn, bool>();
+    m_dciRxCb = MakeNullCallback<void, NbIotDci>();
+    m_npdschRxCb = MakeNullCallback<void, uint8_t, bool, Ptr<Packet>, bool, double>();
+    m_getDlHarqSinrCb = MakeNullCallback<double, uint8_t, bool>();
+    m_updateDlHarqSinrCb = MakeNullCallback<void, uint8_t, bool, double, bool>();
+    NbIotPhy::DoDispose();
+}
+
+void
+NbIotUePhy::SetImsi(uint64_t imsi)
+{
+    m_imsi = imsi;
+}
+
+uint64_t
+NbIotUePhy::GetImsi() const
+{
+    return m_imsi;
+}
+
+void
+NbIotUePhy::SetRnti(uint16_t rnti)
+{
+    m_rnti = rnti;
+}
+
+uint16_t
+NbIotUePhy::GetRnti() const
+{
+    return m_rnti;
+}
+
+void
+NbIotUePhy::SetRaRnti(uint16_t raRnti)
+{
+    m_raRnti = raRnti;
+}
+
+uint16_t
+NbIotUePhy::GetRaRnti() const
+{
+    return m_raRnti;
+}
+
+void
+NbIotUePhy::SetPowerSavingState(NbIotPhyState sleepState)
+{
+    if (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING)
+    {
+        return;
+    }
+    // Cancel active DL receptions when entering sleep
+    if (sleepState == NbIotPhyState::EDRX_SLEEP || sleepState == NbIotPhyState::PSM_SLEEP)
+    {
+        for (auto& rx : m_activeRx)
+        {
+            rx.endEvent.Cancel();
+        }
+        m_activeRx.clear();
+    }
+    SetState(sleepState);
+}
+
+void
+NbIotUePhy::WakeUp()
+{
+    if (m_state == NbIotPhyState::EDRX_SLEEP || m_state == NbIotPhyState::PSM_SLEEP)
+    {
+        SetState(NbIotPhyState::IDLE);
+    }
+}
+
+bool
+NbIotUePhy::IsTxBusy() const
+{
+    return (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING);
+}
+
+Time
+NbIotUePhy::GetEarliestUlTxTime() const
+{
+    Time now = Simulator::Now();
+    return std::max(now, m_txEndTime);
+}
+
+bool
+NbIotUePhy::TransmitUlBurst(Ptr<NbIotSpectrumSignalParameters> params, Time duration)
+{
+    if (!m_txChannel)
+    {
+        return false;
+    }
+
+    WakeUp();
+
+    if (m_state == NbIotPhyState::TX)
+    {
+        NS_LOG_WARN("UE IMSI " << m_imsi << " blocked UL TX because PHY is already in TX");
+        return false;
+    }
+
+    // Evaluate Rel-17 NTN open-loop TA, Doppler pre-compensation, and satellite visibility
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && m_mobility)
+    {
+        m_lastNtnMetrics = m_ntnModel->ComputeLinkMetrics(m_mobility,
+                                                          m_cachedSib31.valid ? &m_cachedSib31
+                                                                              : nullptr,
+                                                          true,
+                                                          m_ulCenterFreqHz);
+        m_ntnVisible = m_lastNtnMetrics.visible;
+        if (!m_ntnVisible)
+        {
+            NS_LOG_INFO("UE IMSI " << m_imsi
+                                   << " aborted UL TX: satellite below min elevation ("
+                                   << m_lastNtnMetrics.serviceElevationDeg << " deg)");
+            return false;
+        }
+        params->txDopplerPreCompHz = m_lastNtnMetrics.preCompensatedDopplerHz;
+        params->txAppliedTaMs = m_lastNtnMetrics.estimatedTaMs;
+        params->residualCfoHz = m_lastNtnMetrics.residualCfoHz;
+        params->residualTimingErrorUs = m_lastNtnMetrics.residualTimingErrorUs;
+        params->extraBeamGainDb = m_ntnModel->ComputeBeamRolloffDb(m_mobility);
+    }
+
+    // HD-FDD Type B: starting TX aborts any active DL RX
+    for (auto& rx : m_activeRx)
+    {
+        rx.endEvent.Cancel();
+    }
+    m_activeRx.clear();
+
+    params->cellId = m_cellId;
+    params->senderImsi = m_imsi;
+    params->duration = duration;
+    params->txPhy = this;
+    params->txAntenna = m_antenna;
+    params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCenterFreqHz,
+                                                                         params->scs,
+                                                                         m_txPowerDbm,
+                                                                         params->startTone,
+                                                                         params->numTones);
+
+    SetState(NbIotPhyState::TX);
+    m_txEndTime = Simulator::Now() + duration + MilliSeconds(NB_IOT_HD_FDD_SWITCH_MS);
+    m_endTxEvent.Cancel();
+    m_endSwitchEvent.Cancel();
+    m_endTxEvent = Simulator::Schedule(duration, &NbIotUePhy::EndTx, this);
+
+    m_txChannel->StartTx(params);
+    return true;
+}
+
+void
+NbIotUePhy::EndTx()
+{
+    NS_LOG_FUNCTION(this);
+    SetState(NbIotPhyState::SWITCHING);
+    m_endSwitchEvent =
+        Simulator::Schedule(MilliSeconds(NB_IOT_HD_FDD_SWITCH_MS), &NbIotUePhy::EndSwitching, this);
+}
+
+void
+NbIotUePhy::EndSwitching()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_state == NbIotPhyState::SWITCHING)
+    {
+        SetState(NbIotPhyState::IDLE);
+    }
+}
+
+bool
+NbIotUePhy::SendNprachPreamble(uint32_t preambleId,
+                               NbIotCoverageLevel ceLevel,
+                               NbIotNprachFormat format,
+                               uint16_t repetitions,
+                               uint32_t occasionId)
+{
+    NS_LOG_FUNCTION(this << preambleId << ceLevel << format << repetitions);
+    const uint16_t rep = std::max<uint16_t>(1, repetitions);
+    const double durMs = NbIotSpec::GetNprachRepetitionDurationMs(format) * static_cast<double>(rep);
+
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->rnti = m_raRnti;
+    params->channelType = NbIotChannelType::NPRACH;
+    params->scs = NbIotSubcarrierSpacing::SCS_3_75_KHZ;
+    params->nprachFormat = format;
+    params->startTone = static_cast<uint8_t>(preambleId % NB_IOT_NUM_SUBCARRIERS_3_75KHZ);
+    params->numTones = 1;
+    params->repetitions = rep;
+    params->preambleId = preambleId;
+    params->nprachOccasionId = occasionId;
+    params->ceLevel = ceLevel;
+
+    return TransmitUlBurst(params, MilliSeconds(durMs));
+}
+
+bool
+NbIotUePhy::SendNpuschF1(const NbIotDci& dci, Ptr<Packet> packet)
+{
+    NS_LOG_FUNCTION(this << dci.rnti << dci.mcs << dci.repetitions);
+    const double durMs =
+        NbIotSpec::GetNpuschF1DurationMs(dci.scs, dci.numTones, dci.resourceIndex, dci.repetitions);
+
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->rnti = (dci.rnti != 0) ? dci.rnti : m_rnti;
+    params->channelType = NbIotChannelType::NPUSCH_F1;
+    params->scs = dci.scs;
+    params->startTone = dci.startSubcarrier;
+    params->numTones = dci.numTones;
+    params->mcs = dci.mcs;
+    params->resourceIndex = dci.resourceIndex;
+    params->repetitions = std::max<uint16_t>(1, dci.repetitions);
+    params->harqProcessId = dci.harqProcessId;
+    params->ndi = dci.ndi;
+    params->tbsBits = dci.tbsBits;
+    params->dci = dci;
+    params->packet = packet ? packet->Copy() : nullptr;
+
+    return TransmitUlBurst(params, MilliSeconds(durMs));
+}
+
+bool
+NbIotUePhy::SendNpuschF2(uint8_t harqProcessId,
+                         bool ack,
+                         uint16_t repetitions,
+                         NbIotSubcarrierSpacing scs,
+                         uint8_t startTone)
+{
+    NS_LOG_FUNCTION(this << static_cast<int>(harqProcessId) << ack << repetitions);
+    const uint16_t rep = std::max<uint16_t>(1, repetitions);
+    const double durMs = NbIotSpec::GetNpuschF2DurationMs(scs) * static_cast<double>(rep);
+
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->rnti = m_rnti;
+    params->channelType = NbIotChannelType::NPUSCH_F2;
+    params->scs = scs;
+    params->startTone = startTone;
+    params->numTones = 1;
+    params->repetitions = rep;
+    params->harqProcessId = harqProcessId;
+    params->harqAck = ack;
+
+    return TransmitUlBurst(params, MilliSeconds(durMs));
+}
+
+void
+NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
+{
+    NS_LOG_FUNCTION(this);
+    auto nbParams = DynamicCast<NbIotSpectrumSignalParameters>(params);
+    if (!nbParams)
+    {
+        return;
+    }
+
+    // Only receive DL channels
+    if (nbParams->channelType != NbIotChannelType::NPBCH &&
+        nbParams->channelType != NbIotChannelType::NPSS_NSSS &&
+        nbParams->channelType != NbIotChannelType::NPDCCH &&
+        nbParams->channelType != NbIotChannelType::NPDSCH)
+    {
+        return;
+    }
+
+    // HD-FDD Type B and power-saving state enforcement:
+    // Cannot receive DL during TX, HD-FDD switching guard, eDRX sleep, or PSM deep sleep
+    if (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING ||
+        m_state == NbIotPhyState::EDRX_SLEEP || m_state == NbIotPhyState::PSM_SLEEP)
+    {
+        return;
+    }
+
+    ActiveReception rx;
+    rx.rxId = m_nextRxId++;
+    rx.params = nbParams;
+    rx.startTime = Simulator::Now();
+    rx.endTime = rx.startTime + nbParams->duration;
+    MapSignalBandsToRxGrid(nbParams->scs,
+                           nbParams->startTone,
+                           nbParams->numTones,
+                           NbIotSubcarrierSpacing::SCS_15_KHZ,
+                           rx.rxStartBand,
+                           rx.rxNumBands);
+
+    // Only enter RX state if burst is broadcast or addressed to this UE
+    const bool isBroadcast =
+        (nbParams->channelType == NbIotChannelType::NPBCH ||
+         nbParams->channelType == NbIotChannelType::NPSS_NSSS || nbParams->rnti == 0);
+    const bool isForMe =
+        isBroadcast || (m_rnti != 0 && nbParams->rnti == m_rnti) ||
+        (m_raRnti != 0 && nbParams->rnti == m_raRnti) || nbParams->dci.isRar ||
+        nbParams->dci.isMsg4;
+
+    if (isForMe && m_state == NbIotPhyState::IDLE)
+    {
+        SetState(NbIotPhyState::RX);
+    }
+
+    rx.endEvent = Simulator::Schedule(nbParams->duration, &NbIotUePhy::EndRx, this, rx.rxId);
+    m_activeRx.push_back(rx);
+    RefreshActiveInterference();
+}
+
+void
+NbIotUePhy::EndRx(uint64_t rxId)
+{
+    NS_LOG_FUNCTION(this << rxId);
+    auto it = std::find_if(m_activeRx.begin(), m_activeRx.end(), [rxId](const ActiveReception& r) {
+        return r.rxId == rxId;
+    });
+    if (it == m_activeRx.end())
+    {
+        return;
+    }
+
+    ActiveReception rx = *it;
+    double interfW = std::max(rx.peakInterferenceWatts, ComputeInterferenceWatts(rx));
+    m_activeRx.erase(it);
+
+    if (m_activeRx.empty() && m_state == NbIotPhyState::RX)
+    {
+        SetState(NbIotPhyState::IDLE);
+    }
+
+    auto p = rx.params;
+    if (!p || !p->psd)
+    {
+        return;
+    }
+
+    // Compute NTN DL visibility, residual CFO, and beam rolloff
+    double residualCfoHz = 0.0;
+    double beamRolloffDb = 0.0;
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && m_mobility)
+    {
+        m_lastNtnMetrics = m_ntnModel->ComputeLinkMetrics(m_mobility,
+                                                          m_cachedSib31.valid ? &m_cachedSib31
+                                                                              : nullptr,
+                                                          false,
+                                                          m_dlCenterFreqHz);
+        m_ntnVisible = m_lastNtnMetrics.visible;
+        if (!m_ntnVisible)
+        {
+            if (p->channelType == NbIotChannelType::NPBCH && !m_beaconRxCb.IsNull())
+            {
+                m_beaconRxCb(p->cellId, -200.0, NbIotSib31Ntn{}, false);
+            }
+            return;
+        }
+        residualCfoHz = m_lastNtnMetrics.residualCfoHz;
+        beamRolloffDb = m_ntnModel->ComputeBeamRolloffDb(m_mobility);
+    }
+
+    double signalW =
+        NbIotSpectrumValueHelper::IntegratePowerWatts(p->psd, rx.rxStartBand, rx.rxNumBands);
+    signalW *= NbIotSpec::DbToLinear(beamRolloffDb);
+    const double noiseW =
+        NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
+    const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
+    const double rxPowerDbm = NbIotSpec::WattsToDbm(signalW);
+
+    // Handle NPBCH / SIB31-NB beacon
+    if (p->channelType == NbIotChannelType::NPBCH)
+    {
+        // RSRP per narrowband reference resource element (~total 180 kHz power - 10*log10(12))
+        // Here we report total carrier RX power (180 kHz) as effective NB-IoT RSRP metric
+        // aligned with CE threshold tables (-110 / -122 dBm).
+        if (p->cellId == m_cellId || m_cellId == 0)
+        {
+            m_lastRsrpDbm = rxPowerDbm;
+            m_lastSinrDb = NbIotSpec::LinearToDb(singleRepSinrLin);
+            if (p->sib31.valid)
+            {
+                m_cachedSib31 = p->sib31;
+            }
+        }
+        if (!m_beaconRxCb.IsNull())
+        {
+            m_beaconRxCb(p->cellId, rxPowerDbm, p->sib31, m_ntnVisible);
+        }
+        return;
+    }
+
+    // Filter non-serving cell traffic
+    if (m_cellId != 0 && p->cellId != m_cellId)
+    {
+        return;
+    }
+
+    // Filter unicast bursts not targeted at this UE
+    const bool targeted = (p->rnti == 0) || (m_rnti != 0 && p->rnti == m_rnti) ||
+                          (m_raRnti != 0 && p->rnti == m_raRnti) || p->dci.isRar ||
+                          p->dci.isMsg4;
+    if (!targeted)
+    {
+        return;
+    }
+
+    double priorSinrLin = 0.0;
+    if (p->channelType == NbIotChannelType::NPDSCH && !m_getDlHarqSinrCb.IsNull())
+    {
+        priorSinrLin = m_getDlHarqSinrCb(p->harqProcessId, p->ndi);
+    }
+
+    double combinedSinrLin = 0.0;
+    const double bler = m_errorModel->ComputeErrorProbability(p->channelType,
+                                                              singleRepSinrLin,
+                                                              p->mcs,
+                                                              p->repetitions,
+                                                              p->scs,
+                                                              residualCfoHz,
+                                                              0.0,
+                                                              NbIotNprachFormat::NPRACH_FORMAT_0,
+                                                              priorSinrLin,
+                                                              &combinedSinrLin);
+    const bool success = m_errorModel->IsDecodingSuccessful(bler);
+    const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
+    m_lastSinrDb = combinedSinrDb;
+
+    if (p->channelType == NbIotChannelType::NPDSCH && !m_updateDlHarqSinrCb.IsNull())
+    {
+        m_updateDlHarqSinrCb(p->harqProcessId, p->ndi, combinedSinrLin, success);
+    }
+
+    m_rxTrace(m_cellId, p->rnti, p->channelType, combinedSinrDb, bler, success);
+
+    if (p->channelType == NbIotChannelType::NPDCCH)
+    {
+        if (success && !m_dciRxCb.IsNull())
+        {
+            m_dciRxCb(p->dci);
+        }
+    }
+    else if (p->channelType == NbIotChannelType::NPDSCH)
+    {
+        if (!m_npdschRxCb.IsNull())
+        {
+            Ptr<Packet> pkt = (success && p->packet) ? p->packet->Copy() : nullptr;
+            m_npdschRxCb(p->harqProcessId, p->ndi, pkt, success, combinedSinrDb);
+        }
+    }
+}
+
+double
+NbIotUePhy::GetLastRsrpDbm() const
+{
+    return m_lastRsrpDbm;
+}
+
+double
+NbIotUePhy::GetLastSinrDb() const
+{
+    return m_lastSinrDb;
+}
+
+const NbIotSib31Ntn&
+NbIotUePhy::GetCachedSib31() const
+{
+    return m_cachedSib31;
+}
+
+bool
+NbIotUePhy::IsSib31Valid() const
+{
+    if (!m_ntnModel || !m_ntnModel->IsNtnEnabled())
+    {
+        return true;
+    }
+    if (!m_cachedSib31.valid)
+    {
+        return false;
+    }
+    return (Simulator::Now() - m_cachedSib31.epochTime) <= m_cachedSib31.ulSyncValidityDuration;
+}
+
+bool
+NbIotUePhy::IsSatelliteVisible() const
+{
+    return m_ntnVisible;
+}
+
+NbIotNtnLinkMetrics
+NbIotUePhy::GetLastNtnMetrics() const
+{
+    return m_lastNtnMetrics;
+}
+
+void
+NbIotUePhy::SetBeaconRxCallback(BeaconRxCallback cb)
+{
+    m_beaconRxCb = cb;
+}
+
+void
+NbIotUePhy::SetDciRxCallback(DciRxCallback cb)
+{
+    m_dciRxCb = cb;
+}
+
+void
+NbIotUePhy::SetNpdschRxCallback(NpdschRxCallback cb)
+{
+    m_npdschRxCb = cb;
+}
+
+void
+NbIotUePhy::SetGetDlHarqPriorSinrCallback(GetDlHarqPriorSinrCallback cb)
+{
+    m_getDlHarqSinrCb = cb;
+}
+
+void
+NbIotUePhy::SetUpdateDlHarqSinrCallback(UpdateDlHarqSinrCallback cb)
+{
+    m_updateDlHarqSinrCb = cb;
+}
+
+} // namespace ns3
