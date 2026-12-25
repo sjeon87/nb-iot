@@ -32,10 +32,11 @@ enum class NbIotMacPduType : uint8_t
 
 /**
  * @ingroup nb-iot
- * @brief Serializable NB-IoT MAC/RLC-SAR PDU header for control and data transport blocks.
+ * @brief Compact 3GPP TS 36.321 / TS 36.322 NB-IoT MAC PDU header for data and control TBs.
  *
- * Supports segmentation and reassembly (SAR) of arbitrary IP packets into small NB-IoT
- * transport blocks, as well as carrying RAR, Msg3, Msg4, and BSR control elements.
+ * Uses standard 1-byte R/R/E/LCID MAC subheaders, 1-byte Short BSR MAC CE (TS 36.321
+ * Table 6.1.3.1-1), 1-byte E/T/RAPID + 6-byte RAR payload (TS 36.321 Sec. 6.1.5/6.2.2),
+ * and a compact 2-byte RLC-SAR header for user-plane segmentation and reassembly.
  */
 class NbIotMacHeader : public Header
 {
@@ -45,6 +46,39 @@ class NbIotMacHeader : public Header
      * @return The object TypeId.
      */
     static TypeId GetTypeId();
+
+    /**
+     * @brief Return the serialized header size in bytes for a DATA_SEGMENT PDU.
+     *
+     * @param withBsr True if a piggybacked Short BSR MAC CE is included.
+     * @return Serialized header size in bytes (3 without BSR, 5 with Short BSR).
+     */
+    static uint32_t GetDataHeaderSize(bool withBsr);
+
+    /**
+     * @brief Return the minimum serialized header size in bytes across all PDU types.
+     *
+     * @return Minimum header size in bytes (2 bytes for standalone Short BSR).
+     */
+    static uint32_t GetMinSerializedSize();
+
+    /**
+     * @brief Quantize a buffer size in bytes to a 6-bit Short BSR index per 3GPP TS 36.321
+     * Table 6.1.3.1-1.
+     *
+     * @param bytes Pending uplink buffer size in bytes.
+     * @return 6-bit BSR index in [0, 63].
+     */
+    static uint8_t EncodeShortBsrIndex(uint32_t bytes);
+
+    /**
+     * @brief Decode a 6-bit Short BSR index to its upper-bound byte value per 3GPP TS 36.321
+     * Table 6.1.3.1-1.
+     *
+     * @param index 6-bit BSR index in [0, 63].
+     * @return Decoded buffer size in bytes.
+     */
+    static uint32_t DecodeShortBsrIndex(uint8_t index);
 
     /**
      * @brief Default constructor.
@@ -92,6 +126,11 @@ class NbIotMacHeader : public Header
     /// Get total number of segments in SDU. @return Total segments.
     uint16_t GetTotalSegments() const;
 
+    /// Set whether this segment is the final segment of the SDU. @param isLast True if final.
+    void SetIsLastSegment(bool isLast);
+    /// Check whether this segment is the final segment of the SDU. @return True if final.
+    bool IsLastSegment() const;
+
     /// Set Buffer Status Report byte count. @param bytes Pending UL bytes.
     void SetBsrBytes(uint32_t bytes);
     /// Get Buffer Status Report byte count. @return Pending UL bytes.
@@ -129,12 +168,13 @@ class NbIotMacHeader : public Header
     uint16_t m_assignedRnti; ///< Assigned temporary/permanent C-RNTI (RAR/Msg4)
     uint16_t m_preambleId;   ///< Preamble index echoed in RAR
     uint16_t m_segmentIndex; ///< Segment index (0..totalSegments-1)
-    uint16_t m_totalSegments;///< Total segments in SDU (>= 1)
+    uint16_t m_totalSegments;///< Total segments in SDU (0 if unknown before last segment)
     uint16_t m_payloadBytes; ///< Valid payload bytes in this segment
     uint32_t m_sduId;        ///< Upper-layer SDU sequence number
     uint32_t m_bsrBytes;     ///< Piggybacked or standalone UL BSR (bytes)
     uint32_t m_taCommandUs;  ///< Timing Advance command (us)
     uint64_t m_imsi;         ///< UE IMSI
+    bool m_isLastSegment;    ///< True if this segment terminates the SDU
 };
 
 } // namespace ns3

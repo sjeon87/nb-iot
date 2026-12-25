@@ -19,6 +19,86 @@ namespace ns3
 
 NS_LOG_COMPONENT_DEFINE("NbIotMac");
 
+namespace
+{
+
+/**
+ * @brief Select the smallest DL subframe index I_SF whose TS 36.213 TBS fits minBytes.
+ *
+ * @param mcs Downlink MCS index (0..13).
+ * @param minBytes Minimum required MAC PDU size in bytes.
+ * @return Subframe index I_SF in [0, 7].
+ */
+uint8_t
+SelectMinDlSfIndex(uint8_t mcs, uint32_t minBytes)
+{
+    const uint32_t minBits = minBytes * 8;
+    for (uint8_t iSf = 0; iSf <= 7; ++iSf)
+    {
+        if (NbIotSpec::GetDlTbsBits(mcs, iSf) >= minBits)
+        {
+            return iSf;
+        }
+    }
+    return 7;
+}
+
+/**
+ * @brief Select the smallest UL resource unit index I_RU whose TS 36.213 TBS fits minBytes.
+ *
+ * @param mcs Uplink MCS index (0..13).
+ * @param minBytes Minimum required MAC PDU size in bytes.
+ * @return Resource unit index I_RU in [0, 7].
+ */
+uint8_t
+SelectMinUlRuIndex(uint8_t mcs, uint32_t minBytes)
+{
+    const uint32_t minBits = minBytes * 8;
+    for (uint8_t iRu = 0; iRu <= 7; ++iRu)
+    {
+        if (NbIotSpec::GetUlTbsBits(mcs, iRu) >= minBits)
+        {
+            return iRu;
+        }
+    }
+    return 7;
+}
+
+/**
+ * @brief Compute max SDU payload bytes per DL TB after MAC/RLC header overhead.
+ *
+ * @param tbsBits Downlink transport block size in bits.
+ * @return Maximum payload bytes per DL TB (>= 1).
+ */
+uint32_t
+ComputeMaxDlPayloadBytes(uint32_t tbsBits)
+{
+    const uint32_t tbsBytes = tbsBits / 8;
+    const uint32_t hdrBytes = NbIotMacHeader::GetDataHeaderSize(false);
+    return (tbsBytes > hdrBytes) ? (tbsBytes - hdrBytes) : 1;
+}
+
+/**
+ * @brief Compute max SDU payload bytes per UL TB reserving MAC/RLC + piggybacked Short BSR bytes.
+ *
+ * @param tbsBits Uplink transport block size in bits.
+ * @return Maximum payload bytes per UL TB (>= 1).
+ */
+uint32_t
+ComputeMaxUlPayloadBytes(uint32_t tbsBits)
+{
+    const uint32_t tbsBytes = tbsBits / 8;
+    const uint32_t hdrWithBsr = NbIotMacHeader::GetDataHeaderSize(true);
+    const uint32_t hdrNoBsr = NbIotMacHeader::GetDataHeaderSize(false);
+    if (tbsBytes > hdrWithBsr)
+    {
+        return tbsBytes - hdrWithBsr;
+    }
+    return (tbsBytes > hdrNoBsr) ? (tbsBytes - hdrNoBsr) : 1;
+}
+
+} // namespace
+
 // ========================================================================= //
 // NbIotSarBuffer
 // ========================================================================= //
@@ -37,7 +117,7 @@ NbIotSarBuffer::SegmentSdu(Ptr<Packet> sdu,
         return segments;
     }
 
-    const uint32_t chunkMax = std::max<uint32_t>(16, maxPayloadBytes);
+    const uint32_t chunkMax = std::max<uint32_t>(1u, maxPayloadBytes);
     const uint32_t totalBytes = sdu->GetSize();
     const uint16_t totalSegs =
         static_cast<uint16_t>((totalBytes + chunkMax - 1) / chunkMax);
@@ -56,6 +136,7 @@ NbIotSarBuffer::SegmentSdu(Ptr<Packet> sdu,
         hdr.SetSduId(sduId);
         hdr.SetSegmentIndex(idx);
         hdr.SetTotalSegments(totalSegs);
+        hdr.SetIsLastSegment(idx + 1 == totalSegs);
         hdr.SetPayloadBytes(static_cast<uint16_t>(len));
         frag->AddHeader(hdr);
 
@@ -68,39 +149,65 @@ NbIotSarBuffer::SegmentSdu(Ptr<Packet> sdu,
 Ptr<Packet>
 NbIotSarBuffer::AddSegment(const NbIotMacHeader& hdr, Ptr<Packet> payload)
 {
-    if (!payload || hdr.GetTotalSegments() == 0 ||
-        hdr.GetSegmentIndex() >= hdr.GetTotalSegments())
+    if (!payload)
     {
         return nullptr;
     }
 
-    if (hdr.GetTotalSegments() == 1)
+    const uint16_t idx = hdr.GetSegmentIndex();
+    const uint16_t hdrTotal = hdr.GetTotalSegments();
+    if (hdrTotal > 0 && idx >= hdrTotal)
+    {
+        return nullptr;
+    }
+
+    const bool isLast = hdr.IsLastSegment() || (hdrTotal > 0 && idx + 1 == hdrTotal);
+    if (isLast && idx == 0)
     {
         return payload->Copy();
     }
 
     const auto key = std::make_pair(hdr.GetRnti(), hdr.GetSduId());
     auto& entry = m_pending[key];
-    if (entry.totalSegments == 0)
+    if (isLast)
     {
-        entry.totalSegments = hdr.GetTotalSegments();
-        entry.segments.assign(entry.totalSegments, nullptr);
+        const uint16_t expectedTotal = static_cast<uint16_t>(idx + 1);
+        if (entry.totalSegments > 0 && entry.totalSegments != expectedTotal)
+        {
+            entry.segments.clear();
+            entry.receivedCount = 0;
+        }
+        entry.totalSegments = expectedTotal;
+    }
+    else if (hdrTotal > 0 && entry.totalSegments == 0)
+    {
+        entry.totalSegments = hdrTotal;
+    }
+
+    const uint16_t minSize =
+        std::max<uint16_t>(static_cast<uint16_t>(idx + 1), entry.totalSegments);
+    if (entry.segments.size() < minSize)
+    {
+        entry.segments.resize(minSize, nullptr);
     }
     entry.lastUpdate = Simulator::Now();
 
-    const uint16_t idx = hdr.GetSegmentIndex();
-    if (idx < entry.segments.size() && !entry.segments[idx])
+    if (!entry.segments[idx])
     {
         entry.segments[idx] = payload->Copy();
         entry.receivedCount++;
     }
 
-    if (entry.receivedCount == entry.totalSegments)
+    if (entry.totalSegments > 0 && entry.receivedCount == entry.totalSegments)
     {
         Ptr<Packet> assembled = Create<Packet>();
-        for (const auto& seg : entry.segments)
+        for (uint16_t i = 0; i < entry.totalSegments; ++i)
         {
-            assembled->AddAtEnd(seg);
+            if (!entry.segments[i])
+            {
+                return nullptr;
+            }
+            assembled->AddAtEnd(entry.segments[i]);
         }
         m_pending.erase(key);
         return assembled;
@@ -485,7 +592,7 @@ NbIotEnbMac::HandleNprachRx(uint64_t imsi,
 
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ceLevel)];
 
-    // Build Msg2 RAR MAC PDU
+    // Build Msg2 RAR MAC PDU (TS 36.321 Sec. 6.1.5 / 6.2.2: 1B E/T/RAPID + 6B MAC RAR = 7B)
     NbIotMacHeader rarHdr;
     rarHdr.SetPduType(NbIotMacPduType::RAR);
     rarHdr.SetRnti(tempRnti);
@@ -494,14 +601,14 @@ NbIotEnbMac::HandleNprachRx(uint64_t imsi,
     rarHdr.SetCeLevel(ceLevel);
     rarHdr.SetTaCommandUs(static_cast<uint32_t>(std::max(0.0, residualTimingErrorUs)));
 
-    Ptr<Packet> rarPkt = Create<Packet>(8);
+    Ptr<Packet> rarPkt = Create<Packet>(0);
     rarPkt->AddHeader(rarHdr);
 
     NbIotDci rarDci;
     rarDci.format = NbIotDciFormat::DCI_N1;
     rarDci.rnti = tempRnti;
     rarDci.mcs = std::min<uint8_t>(ceCfg.defaultDlMcs, 4); // Robust MCS for RAR
-    rarDci.resourceIndex = 1;                              // 2 subframes
+    rarDci.resourceIndex = SelectMinDlSfIndex(rarDci.mcs, rarPkt->GetSize());
     rarDci.repetitions = ceCfg.npdschRepetitions;
     rarDci.schedulingDelayMs = 4;
     rarDci.harqFeedbackDisabled = true; // RAR does not use HARQ-ACK
@@ -530,18 +637,20 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
     auto& ctx = it->second;
     RefreshUeActivity(ctx);
 
-    // Reconcile in-flight UL granted bytes for this HARQ process
-    auto grantIt = ctx.ulGrantBytesByHarq.find(harqId);
-    if (grantIt != ctx.ulGrantBytesByHarq.end())
-    {
-        const uint32_t granted = grantIt->second;
-        ctx.inFlightUlGrantedBytes =
-            (ctx.inFlightUlGrantedBytes > granted) ? (ctx.inFlightUlGrantedBytes - granted) : 0;
-        ctx.ulGrantBytesByHarq.erase(grantIt);
-    }
+    auto reconcileUlGrant = [&ctx, harqId]() {
+        auto grantIt = ctx.ulGrantBytesByHarq.find(harqId);
+        if (grantIt != ctx.ulGrantBytesByHarq.end())
+        {
+            const uint32_t granted = grantIt->second;
+            ctx.inFlightUlGrantedBytes =
+                (ctx.inFlightUlGrantedBytes > granted) ? (ctx.inFlightUlGrantedBytes - granted) : 0;
+            ctx.ulGrantBytesByHarq.erase(grantIt);
+        }
+    };
 
     if (!success || !packet)
     {
+        reconcileUlGrant();
         if (ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId))
         {
             ctx.ulHarq->HandleNack(harqId);
@@ -550,11 +659,12 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
         return;
     }
 
-    NbIotMacHeader hdr;
-    if (packet->GetSize() < hdr.GetSerializedSize())
+    if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
     {
+        reconcileUlGrant();
         return;
     }
+    NbIotMacHeader hdr;
     packet->RemoveHeader(hdr);
 
     if (hdr.GetPduType() == NbIotMacPduType::MSG3_RRC_REQ)
@@ -580,14 +690,14 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
         msg4Hdr.SetImsi(imsi);
         msg4Hdr.SetCeLevel(ctx.ceLevel);
 
-        Ptr<Packet> msg4Pkt = Create<Packet>(8);
+        Ptr<Packet> msg4Pkt = Create<Packet>(0);
         msg4Pkt->AddHeader(msg4Hdr);
 
         NbIotDci msg4Dci;
         msg4Dci.format = NbIotDciFormat::DCI_N1;
         msg4Dci.rnti = rnti;
         msg4Dci.mcs = std::min<uint8_t>(ceCfg.defaultDlMcs, 4);
-        msg4Dci.resourceIndex = 1;
+        msg4Dci.resourceIndex = SelectMinDlSfIndex(msg4Dci.mcs, msg4Pkt->GetSize());
         msg4Dci.repetitions = ceCfg.npdschRepetitions;
         msg4Dci.schedulingDelayMs = 4;
         msg4Dci.harqFeedbackDisabled = true;
@@ -607,10 +717,25 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (hdr.GetPduType() == NbIotMacPduType::BSR)
     {
-        ctx.reportedBsrBytes = std::max(ctx.reportedBsrBytes, hdr.GetBsrBytes());
+        if (hdr.GetBsrBytes() == 0)
+        {
+            // Padding Short BSR answering a scheduled UL grant with an empty UE buffer
+            reconcileUlGrant();
+            if (ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId))
+            {
+                ctx.ulHarq->HandleAck(harqId);
+            }
+            ctx.reportedBsrBytes = 0;
+        }
+        else
+        {
+            ctx.reportedBsrBytes = std::max(ctx.reportedBsrBytes, hdr.GetBsrBytes());
+        }
         TriggerScheduler();
         return;
     }
+
+    reconcileUlGrant();
 
     if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT)
     {
@@ -619,6 +744,7 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
             ctx.ulHarq->HandleAck(harqId);
         }
         ctx.reportedBsrBytes = hdr.GetBsrBytes();
+        hdr.SetRnti(rnti);
 
         Ptr<Packet> fullSdu = m_ulReassembly.AddSegment(hdr, packet);
         if (fullSdu && !m_ulSduRxCb.IsNull())
@@ -698,7 +824,7 @@ NbIotEnbMac::EnqueueDlSdu(uint64_t imsi, Ptr<Packet> sdu)
             const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ctx.ceLevel)];
             const uint32_t tbsBits =
                 NbIotSpec::GetDlTbsBits(ceCfg.defaultDlMcs, ceCfg.defaultDlSfIndex);
-            const uint32_t maxPayloadBytes = std::max<uint32_t>(16, tbsBits / 8);
+            const uint32_t maxPayloadBytes = ComputeMaxDlPayloadBytes(tbsBits);
 
             auto segs = NbIotSarBuffer::SegmentSdu(sdu,
                                                    m_nextDlSduId++,
@@ -732,7 +858,7 @@ NbIotEnbMac::FlushPendingDlForImsi(uint64_t imsi, UeContext& ueCtx)
 
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ueCtx.ceLevel)];
     const uint32_t tbsBits = NbIotSpec::GetDlTbsBits(ceCfg.defaultDlMcs, ceCfg.defaultDlSfIndex);
-    const uint32_t maxPayloadBytes = std::max<uint32_t>(16, tbsBits / 8);
+    const uint32_t maxPayloadBytes = ComputeMaxDlPayloadBytes(tbsBits);
 
     while (!it->second.empty())
     {
@@ -817,17 +943,18 @@ NbIotEnbMac::SendPaging(uint64_t imsi, uint32_t attempt)
     pageHdr.SetRnti(0);
     pageHdr.SetImsi(imsi);
 
-    Ptr<Packet> pagePkt = Create<Packet>(4);
+    Ptr<Packet> pagePkt = Create<Packet>(0);
     pagePkt->AddHeader(pageHdr);
 
     NbIotDci pageDci;
     pageDci.format = NbIotDciFormat::DCI_N2;
     pageDci.rnti = 0; // Broadcast paging
     pageDci.mcs = 2;
-    pageDci.resourceIndex = 1;
+    pageDci.resourceIndex = SelectMinDlSfIndex(pageDci.mcs, pagePkt->GetSize());
     pageDci.repetitions = ceCfg.npdschRepetitions;
     pageDci.schedulingDelayMs = 4;
     pageDci.harqFeedbackDisabled = true;
+    pageDci.tbsBits = NbIotSpec::GetDlTbsBits(pageDci.mcs, pageDci.resourceIndex);
 
     const double pdcchDurMs = static_cast<double>(ceCfg.npdcchRepetitions);
     const double pdschDurMs =
@@ -869,11 +996,14 @@ NbIotEnbMac::ScheduleUlGrant(UeContext& ueCtx, uint8_t harqId, bool isRetx)
     const uint32_t kOffsetMs = GetActiveKOffsetMs();
     const uint32_t baseK2Ms = 8;
     const uint32_t schedDelayMs = baseK2Ms + kOffsetMs;
-    const uint32_t tbsBits = NbIotSpec::GetUlTbsBits(ceCfg.defaultUlMcs, ceCfg.defaultUlRuIndex);
-    const uint32_t grantPayloadBytes = std::max<uint32_t>(16, tbsBits / 8);
+    const uint8_t ulRuIndex =
+        std::max(ceCfg.defaultUlRuIndex,
+                 SelectMinUlRuIndex(ceCfg.defaultUlMcs, NbIotMacHeader::GetDataHeaderSize(false) + 1));
+    const uint32_t tbsBits = NbIotSpec::GetUlTbsBits(ceCfg.defaultUlMcs, ulRuIndex);
+    const uint32_t grantPayloadBytes = ComputeMaxUlPayloadBytes(tbsBits);
     const double ulDurMs = NbIotSpec::GetNpuschF1DurationMs(ceCfg.ulScs,
                                                             ceCfg.defaultUlTones,
-                                                            ceCfg.defaultUlRuIndex,
+                                                            ulRuIndex,
                                                             ceCfg.npuschRepetitions);
 
     const uint16_t pdcchReps = std::max<uint16_t>(1, ceCfg.npdcchRepetitions);
@@ -911,7 +1041,7 @@ NbIotEnbMac::ScheduleUlGrant(UeContext& ueCtx, uint8_t harqId, bool isRetx)
     dci.format = NbIotDciFormat::DCI_N0;
     dci.rnti = ueCtx.rnti;
     dci.mcs = ceCfg.defaultUlMcs;
-    dci.resourceIndex = ceCfg.defaultUlRuIndex;
+    dci.resourceIndex = ulRuIndex;
     dci.numTones = ceCfg.defaultUlTones;
     dci.scs = ceCfg.ulScs;
     dci.repetitions = ceCfg.npuschRepetitions;
@@ -1025,7 +1155,8 @@ NbIotEnbMac::RunScheduler()
                     dci.format = NbIotDciFormat::DCI_N1;
                     dci.rnti = rnti;
                     dci.mcs = ceCfg.defaultDlMcs;
-                    dci.resourceIndex = ceCfg.defaultDlSfIndex;
+                    dci.resourceIndex = std::max(ceCfg.defaultDlSfIndex,
+                                                 SelectMinDlSfIndex(dci.mcs, seg->GetSize()));
                     dci.repetitions = ceCfg.npdschRepetitions;
                     dci.schedulingDelayMs = 4;
                     dci.harqAckDelayMs = 12;
@@ -1471,7 +1602,7 @@ NbIotUeMac::SegmentQueuedUlSdus()
 {
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
     const uint32_t tbsBits = NbIotSpec::GetUlTbsBits(ceCfg.defaultUlMcs, ceCfg.defaultUlRuIndex);
-    const uint32_t maxPayloadBytes = std::max<uint32_t>(16, tbsBits / 8);
+    const uint32_t maxPayloadBytes = ComputeMaxUlPayloadBytes(tbsBits);
 
     while (!m_ulSduQueue.empty())
     {
@@ -1589,8 +1720,10 @@ NbIotUeMac::TransmitNprachAttempt()
     const uint32_t kOffsetMs = GetActiveKOffsetMs();
     const double nprachDurMs = NbIotSpec::GetNprachRepetitionDurationMs(ceCfg.nprachFormat) *
                                static_cast<double>(ceCfg.nprachRepetitions);
+    const uint8_t rarMcs = std::min<uint8_t>(ceCfg.defaultDlMcs, 4);
+    const uint8_t rarSfIdx = SelectMinDlSfIndex(rarMcs, 7u);
     const double rarDlDurMs = static_cast<double>(ceCfg.npdcchRepetitions) + 4.0 +
-                              NbIotSpec::GetNpdschDurationMs(1, ceCfg.npdschRepetitions);
+                              NbIotSpec::GetNpdschDurationMs(rarSfIdx, ceCfg.npdschRepetitions);
     const Time rarWindow =
         rtt + MilliSeconds(nprachDurMs + rarDlDurMs + static_cast<double>(kOffsetMs) + 350.0);
 
@@ -1682,17 +1815,18 @@ NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t /* taCommandUs */)
     msg3Hdr.SetCeLevel(m_ceLevel);
     msg3Hdr.SetBsrBytes(GetPendingUlPayloadBytes());
 
-    Ptr<Packet> msg3Pkt = Create<Packet>(8);
+    Ptr<Packet> msg3Pkt = Create<Packet>(0);
     msg3Pkt->AddHeader(msg3Hdr);
 
     NbIotDci msg3Dci;
     msg3Dci.format = NbIotDciFormat::DCI_N0;
     msg3Dci.rnti = assignedRnti;
     msg3Dci.mcs = std::min<uint8_t>(ceCfg.defaultUlMcs, 4);
-    msg3Dci.resourceIndex = 1; // 2 RUs
+    msg3Dci.resourceIndex = SelectMinUlRuIndex(msg3Dci.mcs, msg3Pkt->GetSize());
     msg3Dci.numTones = ceCfg.defaultUlTones;
     msg3Dci.scs = ceCfg.ulScs;
     msg3Dci.repetitions = ceCfg.npuschRepetitions;
+    msg3Dci.tbsBits = NbIotSpec::GetUlTbsBits(msg3Dci.mcs, msg3Dci.resourceIndex);
     msg3Dci.isMsg3 = true;
 
     const bool sent = m_phy->SendNpuschF1(msg3Dci, msg3Pkt);
@@ -1709,8 +1843,10 @@ NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t /* taCommandUs */)
                                                               msg3Dci.numTones,
                                                               msg3Dci.resourceIndex,
                                                               msg3Dci.repetitions);
+    const uint8_t msg4Mcs = std::min<uint8_t>(ceCfg.defaultDlMcs, 4);
+    const uint8_t msg4SfIdx = SelectMinDlSfIndex(msg4Mcs, 11u);
     const double msg4DurMs = static_cast<double>(ceCfg.npdcchRepetitions) + 4.0 +
-                             NbIotSpec::GetNpdschDurationMs(1, ceCfg.npdschRepetitions);
+                             NbIotSpec::GetNpdschDurationMs(msg4SfIdx, ceCfg.npdschRepetitions);
     const Time crTimeout =
         rtt + MilliSeconds(msg3DurMs + msg4DurMs + static_cast<double>(kOffsetMs) + 450.0);
 
@@ -1767,11 +1903,16 @@ NbIotUeMac::ExecuteUlGrant(NbIotDci dci)
 
     SegmentQueuedUlSdus();
 
+    const uint32_t grantTbsBits =
+        (dci.tbsBits > 0) ? dci.tbsBits : NbIotSpec::GetUlTbsBits(dci.mcs, dci.resourceIndex);
+    const uint32_t grantTbsBytes = grantTbsBits / 8;
+
     Ptr<Packet> txPkt = nullptr;
     auto bufIt = m_ulHarqBuffers.find(dci.harqProcessId);
     const bool isRetx = (bufIt != m_ulHarqBuffers.end() && bufIt->second.first == dci.ndi &&
                          bufIt->second.second != nullptr && !dci.harqFeedbackDisabled);
 
+    bool needStandaloneBsr = false;
     if (isRetx)
     {
         txPkt = bufIt->second.second->Copy();
@@ -1781,12 +1922,38 @@ NbIotUeMac::ExecuteUlGrant(NbIotDci dci)
         txPkt = m_ulSegmentQueue.front();
         m_ulSegmentQueue.pop_front();
 
-        // Stamp up-to-date remaining BSR bytes onto outgoing MAC header
+        // Stamp up-to-date remaining BSR bytes if Short BSR CE fits inside the granted TBS
         NbIotMacHeader hdr;
         txPkt->RemoveHeader(hdr);
+        const uint32_t payloadBytes = txPkt->GetSize();
         hdr.SetRnti(m_rnti);
-        hdr.SetBsrBytes(GetPendingUlPayloadBytes());
+        const uint32_t remainingBytes = GetPendingUlPayloadBytes();
+        if (remainingBytes > 0 &&
+            payloadBytes + NbIotMacHeader::GetDataHeaderSize(true) <= grantTbsBytes)
+        {
+            hdr.SetBsrBytes(remainingBytes);
+        }
+        else
+        {
+            hdr.SetBsrBytes(0);
+            needStandaloneBsr = (remainingBytes > 0);
+        }
         txPkt->AddHeader(hdr);
+
+        if (!dci.harqFeedbackDisabled)
+        {
+            m_ulHarqBuffers[dci.harqProcessId] = std::make_pair(dci.ndi, txPkt->Copy());
+        }
+    }
+    else if (grantTbsBytes >= NbIotMacHeader::GetMinSerializedSize())
+    {
+        // Per 3GPP TS 36.321 Sec. 5.4.3.1, send a 0-byte padding Short BSR when buffer is empty
+        NbIotMacHeader padBsrHdr;
+        padBsrHdr.SetPduType(NbIotMacPduType::BSR);
+        padBsrHdr.SetRnti(m_rnti);
+        padBsrHdr.SetBsrBytes(0);
+        txPkt = Create<Packet>(0);
+        txPkt->AddHeader(padBsrHdr);
 
         if (!dci.harqFeedbackDisabled)
         {
@@ -1799,6 +1966,10 @@ NbIotUeMac::ExecuteUlGrant(NbIotDci dci)
     }
 
     m_phy->SendNpuschF1(dci, txPkt);
+    if (needStandaloneBsr && !m_bsrPending)
+    {
+        SendBsrRequest();
+    }
     if (m_rrc)
     {
         m_rrc->NotifyDataActivity();
@@ -1859,17 +2030,18 @@ NbIotUeMac::SendBsrRequest()
     bsrHdr.SetCeLevel(m_ceLevel);
     bsrHdr.SetBsrBytes(pendingBytes);
 
-    Ptr<Packet> bsrPkt = Create<Packet>(4);
+    Ptr<Packet> bsrPkt = Create<Packet>(0);
     bsrPkt->AddHeader(bsrHdr);
 
     NbIotDci bsrDci;
     bsrDci.format = NbIotDciFormat::DCI_N0;
     bsrDci.rnti = m_rnti;
     bsrDci.mcs = std::min<uint8_t>(ceCfg.defaultUlMcs, 4);
-    bsrDci.resourceIndex = 0; // 1 RU
+    bsrDci.resourceIndex = SelectMinUlRuIndex(bsrDci.mcs, bsrPkt->GetSize());
     bsrDci.numTones = ceCfg.defaultUlTones;
     bsrDci.scs = ceCfg.ulScs;
     bsrDci.repetitions = ceCfg.npuschRepetitions;
+    bsrDci.tbsBits = NbIotSpec::GetUlTbsBits(bsrDci.mcs, bsrDci.resourceIndex);
 
     m_bsrPending = true;
     m_phy->SendNpuschF1(bsrDci, bsrPkt);
@@ -1920,11 +2092,11 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         return;
     }
 
-    NbIotMacHeader hdr;
-    if (packet->GetSize() < hdr.GetSerializedSize())
+    if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
     {
         return;
     }
+    NbIotMacHeader hdr;
     packet->RemoveHeader(hdr);
 
     if (hdr.GetPduType() == NbIotMacPduType::PAGING)
@@ -1981,12 +2153,14 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         return;
     }
 
-    if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT && m_connected && hdr.GetRnti() == m_rnti)
+    if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT && m_connected &&
+        (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti))
     {
         if (m_rrc)
         {
             m_rrc->NotifyDataActivity();
         }
+        hdr.SetRnti(m_rnti);
         Ptr<Packet> fullSdu = m_dlReassembly.AddSegment(hdr, packet);
         if (fullSdu && !m_dlSduRxCb.IsNull())
         {
