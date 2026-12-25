@@ -797,6 +797,13 @@ NbIotEnbMac::HandleNprachRx(uint64_t imsi,
 
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ceLevel)];
 
+    // Account for the UE's HD-FDD Type B TX->RX switching guard after NPRACH TX
+    // (3GPP TS 36.321 Sec. 5.1.4: RAR monitoring begins after NPRACH + switching gap).
+    const Time now = Simulator::Now();
+    const Time oneWay = EstimateOneWayDelay();
+    const Time ueNprachEnd = (now > oneWay) ? (now - oneWay) : Seconds(0);
+    AddUeUlWindow(ctx, ueNprachEnd, ueNprachEnd + MilliSeconds(NB_IOT_HD_FDD_SWITCH_MS));
+
     // Build Msg2 RAR MAC PDU (TS 36.321 Sec. 6.1.5 / 6.2.2: 1B E/T/RAPID + 6B MAC RAR = 7B)
     NbIotMacHeader rarHdr;
     rarHdr.SetPduType(NbIotMacPduType::RAR);
@@ -862,6 +869,15 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     auto& ctx = it->second;
     RefreshUeActivity(ctx);
+
+    // Account for the UE's HD-FDD Type B TX->RX switching guard after NPUSCH Format 1 TX
+    // so immediate DL responses (e.g., Msg4 or UL retx grant) do not arrive during SWITCHING.
+    {
+        const Time now = Simulator::Now();
+        const Time oneWay = EstimateOneWayDelay();
+        const Time ueUlEnd = (now > oneWay) ? (now - oneWay) : Seconds(0);
+        AddUeUlWindow(ctx, ueUlEnd, ueUlEnd + MilliSeconds(NB_IOT_HD_FDD_SWITCH_MS));
+    }
 
     auto reconcileUlGrant = [&ctx, harqId]() {
         auto grantIt = ctx.ulGrantBytesByHarq.find(harqId);
@@ -1034,6 +1050,14 @@ NbIotEnbMac::HandleNpuschF2Rx(uint16_t rnti, uint8_t harqId, bool ack, bool succ
     }
     auto& ctx = it->second;
     RefreshUeActivity(ctx);
+
+    // Account for the UE's HD-FDD Type B TX->RX switching guard after NPUSCH Format 2 TX.
+    {
+        const Time now = Simulator::Now();
+        const Time oneWay = EstimateOneWayDelay();
+        const Time ueAckEnd = (now > oneWay) ? (now - oneWay) : Seconds(0);
+        AddUeUlWindow(ctx, ueAckEnd, ueAckEnd + MilliSeconds(NB_IOT_HD_FDD_SWITCH_MS));
+    }
 
     if (success && ack)
     {
@@ -1682,7 +1706,6 @@ NbIotUeMac::NbIotUeMac()
       m_enbEstimatedBsrBytes(0),
       m_bsrPending(false),
       m_backoffIndicatorMax(MilliSeconds(160)),
-      m_hasPendingDlDci(false),
       m_rng(CreateObject<UniformRandomVariable>())
 {
     NS_LOG_FUNCTION(this);
@@ -1710,6 +1733,7 @@ NbIotUeMac::DoDispose()
     m_ulSduQueue.clear();
     m_activeUlSdu = {};
     m_enbEstimatedBsrBytes = 0;
+    ClearPendingDlDcis();
     m_dlReassembly.Clear();
     m_phy = nullptr;
     m_rrc = nullptr;
@@ -1886,7 +1910,7 @@ NbIotUeMac::OnRrcRelease()
     m_raInProgress = false;
     m_bsrPending = false;
     m_enbEstimatedBsrBytes = 0;
-    m_hasPendingDlDci = false;
+    ClearPendingDlDcis();
     m_nprachTxEvent.Cancel();
     m_rarTimeoutEvent.Cancel();
     m_crTimeoutEvent.Cancel();
@@ -1895,6 +1919,7 @@ NbIotUeMac::OnRrcRelease()
     if (m_phy)
     {
         m_phy->SetRnti(0);
+        m_phy->SetRaRnti(0);
     }
     if (m_dlHarq)
     {
@@ -2046,6 +2071,9 @@ NbIotUeMac::TransmitNprachAttempt()
     {
         m_raInProgress = false;
         m_bsrPending = false;
+        m_pendingRarDcis.clear();
+        m_pendingMsg4Dci.reset();
+        m_phy->SetRaRnti(0);
         m_nprachTxEvent.Cancel();
         m_rarTimeoutEvent.Cancel();
         m_crTimeoutEvent.Cancel();
@@ -2097,6 +2125,7 @@ NbIotUeMac::TransmitNprachAttempt()
     if (!started)
     {
         // Blocked by satellite invisibility or HD-FDD busy -> retry later
+        m_phy->SetRaRnti(0);
         ScheduleRaRetry();
         return;
     }
@@ -2128,6 +2157,11 @@ NbIotUeMac::OnRarWindowTimeout()
     {
         return;
     }
+    m_pendingRarDcis.clear();
+    if (m_phy)
+    {
+        m_phy->SetRaRnti(0);
+    }
     ScheduleRaRetry();
 }
 
@@ -2138,6 +2172,12 @@ NbIotUeMac::OnContentionResolutionTimeout()
     if (!m_raInProgress)
     {
         return;
+    }
+    m_pendingRarDcis.clear();
+    m_pendingMsg4Dci.reset();
+    if (m_phy)
+    {
+        m_phy->SetRaRnti(0);
     }
     if (!m_connected)
     {
@@ -2157,6 +2197,12 @@ NbIotUeMac::ScheduleRaRetry()
     {
         m_raInProgress = false;
         m_bsrPending = false;
+        m_pendingRarDcis.clear();
+        m_pendingMsg4Dci.reset();
+        if (m_phy)
+        {
+            m_phy->SetRaRnti(0);
+        }
         return;
     }
 
@@ -2175,6 +2221,12 @@ NbIotUeMac::ScheduleRaRetry()
             // Give up current RA session; will restart on next beacon/packet
             m_raInProgress = false;
             m_bsrPending = false;
+            m_pendingRarDcis.clear();
+            m_pendingMsg4Dci.reset();
+            if (m_phy)
+            {
+                m_phy->SetRaRnti(0);
+            }
             if (!m_connected && m_rrc)
             {
                 m_rrc->NotifyRaFailed();
@@ -2283,19 +2335,113 @@ NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t taCommandUs)
         Simulator::Schedule(crTimeout, &NbIotUeMac::OnContentionResolutionTimeout, this);
 }
 
+NbIotUeMac::PendingDlDci
+NbIotUeMac::MakePendingDlDci(const NbIotDci& dci, Time dciEndTime)
+{
+    const uint32_t k0Ms = std::max<uint32_t>(4, dci.schedulingDelayMs);
+    const double pdschDurMs = NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
+    PendingDlDci entry;
+    entry.dci = dci;
+    entry.expiresAt = dciEndTime + MilliSeconds(static_cast<double>(k0Ms) + pdschDurMs + 20.0);
+    return entry;
+}
+
+void
+NbIotUeMac::PruneExpiredPendingDlDcis(Time now)
+{
+    for (auto it = m_pendingDlDataDcis.begin(); it != m_pendingDlDataDcis.end();)
+    {
+        if (it->second.expiresAt < now)
+        {
+            it = m_pendingDlDataDcis.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (m_pendingPagingDci.has_value() && m_pendingPagingDci->expiresAt < now)
+    {
+        m_pendingPagingDci.reset();
+    }
+    m_pendingRarDcis.erase(std::remove_if(m_pendingRarDcis.begin(),
+                                          m_pendingRarDcis.end(),
+                                          [now](const PendingDlDci& entry) {
+                                              return entry.expiresAt < now;
+                                          }),
+                           m_pendingRarDcis.end());
+    if (m_pendingMsg4Dci.has_value() && m_pendingMsg4Dci->expiresAt < now)
+    {
+        m_pendingMsg4Dci.reset();
+    }
+}
+
+void
+NbIotUeMac::ClearPendingDlDcis()
+{
+    m_pendingDlDataDcis.clear();
+    m_pendingPagingDci.reset();
+    m_pendingRarDcis.clear();
+    m_pendingMsg4Dci.reset();
+}
+
 void
 NbIotUeMac::HandleDciRx(NbIotDci dci)
 {
     NS_LOG_FUNCTION(this << m_imsi << static_cast<int>(dci.format) << dci.rnti);
 
-    if (dci.format == NbIotDciFormat::DCI_N1 || dci.format == NbIotDciFormat::DCI_N2)
+    const Time now = Simulator::Now();
+    PruneExpiredPendingDlDcis(now);
+
+    if (dci.format == NbIotDciFormat::DCI_N2)
     {
-        const bool forThisUe = (dci.rnti == 0) || (m_rnti != 0 && dci.rnti == m_rnti) ||
-                               (m_raInProgress && (dci.isRar || dci.isMsg4));
-        if (forThisUe)
+        // Paging DCI_N2 is stored separately from unicast DL-SCH/RA DCIs so broadcast paging
+        // never clobbers an active unicast DL assignment.
+        if (dci.rnti == 0 && !m_connected && !m_raInProgress)
         {
-            m_lastDlDci = dci;
-            m_hasPendingDlDci = true;
+            m_pendingPagingDci = MakePendingDlDci(dci, now);
+        }
+        return;
+    }
+
+    if (dci.format == NbIotDciFormat::DCI_N1)
+    {
+        if (dci.isRar)
+        {
+            const uint16_t raRnti = m_phy ? m_phy->GetRaRnti() : 0;
+            const bool rarWindowOpen =
+                m_raInProgress && (m_rarTimeoutEvent.IsPending() || raRnti != 0);
+            const bool rarMatchesUe =
+                (m_rnti == 0) || (dci.rnti == m_rnti) || (raRnti != 0 && dci.rnti == raRnti);
+            if (rarWindowOpen && rarMatchesUe)
+            {
+                m_pendingRarDcis.erase(
+                    std::remove_if(m_pendingRarDcis.begin(),
+                                   m_pendingRarDcis.end(),
+                                   [&dci](const PendingDlDci& existing) {
+                                       return existing.dci.rnti == dci.rnti &&
+                                              existing.dci.preambleId == dci.preambleId;
+                                   }),
+                    m_pendingRarDcis.end());
+                m_pendingRarDcis.push_back(MakePendingDlDci(dci, now));
+            }
+            return;
+        }
+
+        if (dci.isMsg4)
+        {
+            if (m_raInProgress && m_rnti != 0 && dci.rnti == m_rnti)
+            {
+                m_pendingMsg4Dci = MakePendingDlDci(dci, now);
+            }
+            return;
+        }
+
+        // Unicast DL-SCH data assignment keyed per HARQ process so parallel HARQ processes
+        // and control DCIs never overwrite each other.
+        if (m_connected && m_rnti != 0 && dci.rnti == m_rnti)
+        {
+            m_pendingDlDataDcis[dci.harqProcessId] = MakePendingDlDci(dci, now);
         }
         return;
     }
@@ -2598,16 +2744,15 @@ NbIotUeMac::SendBsrRequest()
 
 void
 NbIotUeMac::HandleNpdschRx(uint8_t harqId,
-                           bool /* ndi */,
+                           bool ndi,
                            Ptr<Packet> packet,
                            bool success,
                            double sinrDb)
 {
     NS_LOG_FUNCTION(this << m_imsi << static_cast<int>(harqId) << success << sinrDb);
 
-    const bool hadPendingDlDci = m_hasPendingDlDci;
-    const NbIotDci pendingDlDci = m_lastDlDci;
-    m_hasPendingDlDci = false;
+    const Time now = Simulator::Now();
+    PruneExpiredPendingDlDcis(now);
 
     bool hasHdr = false;
     NbIotMacHeader hdr;
@@ -2617,54 +2762,40 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         hasHdr = true;
     }
 
-    // Determine whether DL HARQ-ACK (NPUSCH Format 2) is required: only for unicast DL-SCH
-    // data TBs (never for RAR, Msg4, Paging, or broadcast).
-    const bool isControlPdu = hasHdr && (hdr.GetPduType() != NbIotMacPduType::DATA_SEGMENT);
-    const bool needHarqAck = m_connected && hadPendingDlDci && !isControlPdu &&
-                             !pendingDlDci.harqFeedbackDisabled && !pendingDlDci.isRar &&
-                             !pendingDlDci.isMsg4 &&
-                             pendingDlDci.format == NbIotDciFormat::DCI_N1 &&
-                             pendingDlDci.rnti == m_rnti && pendingDlDci.harqProcessId == harqId;
-
-    if (needHarqAck && m_phy)
+    if (hasHdr && hdr.GetPduType() == NbIotMacPduType::PAGING)
     {
-        const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
-        // Allocate top subcarrier of PRB for NPUSCH Format 2 to avoid colliding with lower data tones
-        const uint8_t ackTone =
-            (ceCfg.ulScs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 47 : 11;
-        const Time targetAck =
-            Simulator::Now() + MilliSeconds(std::max<uint32_t>(12, pendingDlDci.harqAckDelayMs));
-        const Time actualAck = std::max(targetAck, m_phy->GetEarliestUlTxTime());
-        Simulator::Schedule(std::max(Seconds(0), actualAck - Simulator::Now()),
-                            &NbIotUeMac::SendHarqAck,
-                            this,
-                            harqId,
-                            success,
-                            ceCfg.npuschRepetitions,
-                            ceCfg.ulScs,
-                            ackTone);
-    }
-
-    if (!success || !hasHdr)
-    {
-        return;
-    }
-
-    if (hdr.GetPduType() == NbIotMacPduType::PAGING)
-    {
-        if (hdr.GetImsi() == m_imsi && !m_connected && !m_raInProgress)
+        const bool hadPagingDci = m_pendingPagingDci.has_value();
+        m_pendingPagingDci.reset();
+        if (hadPagingDci && hdr.GetImsi() == m_imsi && !m_connected && !m_raInProgress)
         {
             StartRandomAccess();
         }
         return;
     }
 
-    if (hdr.GetPduType() == NbIotMacPduType::RAR)
+    if (hasHdr && hdr.GetPduType() == NbIotMacPduType::RAR)
     {
+        const uint16_t raRnti = m_phy ? m_phy->GetRaRnti() : 0;
+        auto rarIt = std::find_if(
+            m_pendingRarDcis.begin(),
+            m_pendingRarDcis.end(),
+            [&hdr, raRnti](const PendingDlDci& entry) {
+                return entry.dci.preambleId == hdr.GetPreambleId() &&
+                       (entry.dci.rnti == hdr.GetAssignedRnti() ||
+                        entry.dci.rnti == hdr.GetRnti() ||
+                        (raRnti != 0 && entry.dci.rnti == raRnti));
+            });
+        if (rarIt == m_pendingRarDcis.end())
+        {
+            return;
+        }
+        m_pendingRarDcis.erase(rarIt);
+
         if (m_raInProgress && hdr.GetPreambleId() == m_pendingPreambleId &&
             (!m_connected || hdr.GetAssignedRnti() == m_rnti))
         {
             m_rarTimeoutEvent.Cancel();
+            m_pendingRarDcis.clear();
             const uint16_t msg3Rnti = m_connected ? m_rnti : hdr.GetAssignedRnti();
             if (!m_connected)
             {
@@ -2673,6 +2804,10 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
                 {
                     m_phy->SetRnti(m_rnti);
                 }
+            }
+            if (m_phy)
+            {
+                m_phy->SetRaRnti(0);
             }
             // Schedule Msg3 after k2 (8 ms) respecting HD-FDD
             const Time msg3Time =
@@ -2686,8 +2821,16 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         return;
     }
 
-    if (hdr.GetPduType() == NbIotMacPduType::MSG4_CONTENTION_RES)
+    if (hasHdr && hdr.GetPduType() == NbIotMacPduType::MSG4_CONTENTION_RES)
     {
+        const bool hadMsg4Dci =
+            m_pendingMsg4Dci.has_value() && m_rnti != 0 && m_pendingMsg4Dci->dci.rnti == m_rnti;
+        m_pendingMsg4Dci.reset();
+        if (!hadMsg4Dci)
+        {
+            return;
+        }
+
         if (m_raInProgress && hdr.GetImsi() == m_imsi)
         {
             const bool wasConnected = m_connected;
@@ -2695,9 +2838,11 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
             m_raInProgress = false;
             m_connected = true;
             m_rnti = hdr.GetAssignedRnti();
+            m_pendingRarDcis.clear();
             if (m_phy)
             {
                 m_phy->SetRnti(m_rnti);
+                m_phy->SetRaRnti(0);
             }
             m_raSuccessCount++;
             if (m_rrc)
@@ -2739,8 +2884,41 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         return;
     }
 
-    if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT && m_connected &&
-        (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti))
+    // Unicast DL-SCH data reception (or failed data TB): requires a matching pending DCI_N1
+    // for this HARQ process and NDI; otherwise treat as DTX (no ACK/NACK, no delivery).
+    auto dataIt = m_pendingDlDataDcis.find(harqId);
+    if (!m_connected || m_rnti == 0 || dataIt == m_pendingDlDataDcis.end() ||
+        dataIt->second.dci.rnti != m_rnti || dataIt->second.dci.ndi != ndi)
+    {
+        return;
+    }
+
+    const NbIotDci pendingDlDci = dataIt->second.dci;
+    m_pendingDlDataDcis.erase(dataIt);
+
+    const bool decodedData =
+        success && hasHdr && (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT);
+
+    if (!pendingDlDci.harqFeedbackDisabled && m_phy)
+    {
+        const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
+        // Allocate top subcarrier of PRB for NPUSCH Format 2 to avoid colliding with data tones
+        const uint8_t ackTone =
+            (ceCfg.ulScs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 47 : 11;
+        const Time targetAck =
+            Simulator::Now() + MilliSeconds(std::max<uint32_t>(12, pendingDlDci.harqAckDelayMs));
+        const Time actualAck = std::max(targetAck, m_phy->GetEarliestUlTxTime());
+        Simulator::Schedule(std::max(Seconds(0), actualAck - Simulator::Now()),
+                            &NbIotUeMac::SendHarqAck,
+                            this,
+                            harqId,
+                            decodedData,
+                            ceCfg.npuschRepetitions,
+                            ceCfg.ulScs,
+                            ackTone);
+    }
+
+    if (decodedData && (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti))
     {
         if (m_rrc)
         {

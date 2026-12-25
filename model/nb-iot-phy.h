@@ -757,6 +757,64 @@ class NbIotUePhy : public NbIotPhy
 
   private:
     /**
+     * @brief Decoded downlink scheduling DCI awaiting its paired NPDSCH burst per 3GPP TS 36.213
+     * Sec. 16.4.
+     */
+    struct PendingDlDci
+    {
+        NbIotDci dci{};              ///< Decoded DCI_N1 or DCI_N2 assignment
+        Time dciEndTime{Seconds(0)}; ///< End time of NPDCCH reception at UE PHY
+        Time expiresAt{Seconds(0)};  ///< Latest valid NPDSCH start time for this DCI
+    };
+
+    /**
+     * @brief Record a successfully decoded DL scheduling DCI (DCI_N1 or DCI_N2) for one-shot
+     * NPDSCH gating.
+     *
+     * @param dci Decoded downlink DCI.
+     * @param dciEndTime Reception end timestamp of the NPDCCH burst.
+     */
+    void RecordPendingDlDci(const NbIotDci& dci, Time dciEndTime);
+
+    /**
+     * @brief Check whether a pending decoded DL DCI matches an incoming NPDSCH burst.
+     *
+     * @param entry Stored pending DL DCI entry.
+     * @param params Incoming NPDSCH signal parameters.
+     * @param rxStartTime Arrival start timestamp of the NPDSCH burst.
+     * @return True if entry authorizes demodulation of params.
+     */
+    static bool MatchesPendingDlDci(const PendingDlDci& entry,
+                                    const NbIotSpectrumSignalParameters& params,
+                                    Time rxStartTime);
+
+    /**
+     * @brief Check whether any non-expired pending DL DCI authorizes an incoming NPDSCH burst.
+     *
+     * @param params Incoming NPDSCH signal parameters.
+     * @param rxStartTime Arrival start timestamp of the NPDSCH burst.
+     * @return True if a matching pending DL DCI is present.
+     */
+    bool HasMatchingPendingDlDci(const NbIotSpectrumSignalParameters& params,
+                                 Time rxStartTime) const;
+
+    /**
+     * @brief Match and consume one-shot the pending DL DCI authorizing an incoming NPDSCH burst.
+     *
+     * @param params Incoming NPDSCH signal parameters.
+     * @param rxStartTime Arrival start timestamp of the NPDSCH burst.
+     * @return True if a matching pending DL DCI was found and consumed.
+     */
+    bool ConsumeMatchingPendingDlDci(const NbIotSpectrumSignalParameters& params, Time rxStartTime);
+
+    /**
+     * @brief Prune expired pending DL DCI entries.
+     *
+     * @param now Current simulation timestamp.
+     */
+    void PruneExpiredPendingDlDcis(Time now);
+
+    /**
      * @brief Common helper to transmit an UL burst with HD-FDD enforcement and NTN pre-comp.
      * @param params Signal parameters.
      * @param duration Burst duration.
@@ -792,6 +850,7 @@ class NbIotUePhy : public NbIotPhy
     Time m_txEndTime;                          ///< End of current TX + switching guard
     EventId m_endTxEvent;                      ///< Scheduled EndTx event
     EventId m_endSwitchEvent;                  ///< Scheduled EndSwitching event
+    std::vector<PendingDlDci> m_pendingDlDcis; ///< Decoded DL DCIs awaiting paired NPDSCH
 
     BeaconRxCallback m_beaconRxCb;                 ///< MAC/RRC beacon callback
     DciRxCallback m_dciRxCb;                       ///< MAC DCI callback

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -585,6 +586,36 @@ class NbIotUeMac : public Object
                      uint16_t repetitions,
                      NbIotSubcarrierSpacing scs,
                      uint8_t tone);
+    /**
+     * @brief Decoded downlink scheduling DCI awaiting its paired NPDSCH completion at UE MAC.
+     */
+    struct PendingDlDci
+    {
+        NbIotDci dci{};             ///< Decoded downlink scheduling DCI
+        Time expiresAt{Seconds(0)}; ///< Latest valid NPDSCH completion time
+    };
+
+    /**
+     * @brief Build a PendingDlDci entry with an expiration covering k0 and NPDSCH duration.
+     *
+     * @param dci Decoded downlink DCI.
+     * @param dciEndTime Timestamp when NPDCCH reception finished.
+     * @return Populated PendingDlDci entry.
+     */
+    static PendingDlDci MakePendingDlDci(const NbIotDci& dci, Time dciEndTime);
+
+    /**
+     * @brief Prune expired pending DL DCI entries across data, paging, RAR, and Msg4 slots.
+     *
+     * @param now Current simulation timestamp.
+     */
+    void PruneExpiredPendingDlDcis(Time now);
+
+    /**
+     * @brief Clear all pending DL DCI state (e.g., on RRC release or disposal).
+     */
+    void ClearPendingDlDcis();
+
     struct ActiveSduTx
     {
         Ptr<Packet> sdu{nullptr}; ///< Active UL SDU currently being segmented on demand
@@ -621,8 +652,10 @@ class NbIotUeMac : public Object
     bool m_bsrPending;                            ///< True while waiting for UL grant after BSR
     Time m_backoffIndicatorMax;                   ///< Max random RA retry backoff
 
-    NbIotDci m_lastDlDci;                         ///< Most recently received DL DCI N1
-    bool m_hasPendingDlDci;                       ///< True when expecting NPDSCH after DCI N1
+    std::map<uint8_t, PendingDlDci> m_pendingDlDataDcis; ///< Per-HARQ pending unicast DL DCI_N1
+    std::optional<PendingDlDci> m_pendingPagingDci;      ///< Pending Paging DCI_N2 (isolated)
+    std::vector<PendingDlDci> m_pendingRarDcis;          ///< Pending Msg2 RAR DCIs (isolated)
+    std::optional<PendingDlDci> m_pendingMsg4Dci;        ///< Pending Msg4 DCI_N1 (isolated)
     std::map<uint8_t, std::pair<bool, Ptr<Packet>>> m_ulHarqBuffers; ///< harqId -> (ndi, pkt)
     std::deque<Ptr<Packet>> m_ulSduQueue;         ///< Raw IP SDUs waiting for on-demand TX
     ActiveSduTx m_activeUlSdu;                    ///< Active UL SDU segmentation cursor
