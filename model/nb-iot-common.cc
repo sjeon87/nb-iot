@@ -101,6 +101,10 @@ NbIotSpec::GetUlRuDurationMs(NbIotSubcarrierSpacing scs, uint8_t numTones)
     {
         return 32.0; // Single-tone 3.75 kHz: 16 slots * 2 ms = 32 ms
     }
+    if (scs != NbIotSubcarrierSpacing::SCS_15_KHZ)
+    {
+        NS_ABORT_MSG("Unsupported NPUSCH Format 1 subcarrier spacing: " << scs);
+    }
     switch (numTones)
     {
     case 1:
@@ -119,7 +123,15 @@ NbIotSpec::GetUlRuDurationMs(NbIotSubcarrierSpacing scs, uint8_t numTones)
 double
 NbIotSpec::GetNpuschF2DurationMs(NbIotSubcarrierSpacing scs)
 {
-    return (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 8.0 : 2.0;
+    switch (scs)
+    {
+    case NbIotSubcarrierSpacing::SCS_15_KHZ:
+        return 2.0;
+    case NbIotSubcarrierSpacing::SCS_3_75_KHZ:
+        return 8.0;
+    default:
+        NS_ABORT_MSG("Unsupported NPUSCH Format 2 subcarrier spacing: " << scs);
+    }
 }
 
 double
@@ -128,14 +140,36 @@ NbIotSpec::GetNprachRepetitionDurationMs(NbIotNprachFormat format)
     switch (format)
     {
     case NbIotNprachFormat::NPRACH_FORMAT_0:
-        return 5.6; // 4 symbol groups * 1.4 ms
+        return 5.6; // 4 symbol groups * 1.4 ms (3.75 kHz SCS)
     case NbIotNprachFormat::NPRACH_FORMAT_1:
-        return 6.4; // 4 symbol groups * 1.6 ms
+        return 6.4; // 4 symbol groups * 1.6 ms (3.75 kHz SCS)
     case NbIotNprachFormat::NPRACH_FORMAT_2:
-        return 19.2; // 4 symbol groups * 4.8 ms (1.25 kHz SCS)
+        return 19.2; // 6 symbol groups * 3.2 ms (1.25 kHz SCS, TS 36.211 Table 10.1.6.1-1)
     default:
         return 5.6;
     }
+}
+
+NbIotSubcarrierSpacing
+NbIotSpec::GetNprachScs(NbIotNprachFormat format)
+{
+    return (format == NbIotNprachFormat::NPRACH_FORMAT_2) ? NbIotSubcarrierSpacing::SCS_1_25_KHZ
+                                                          : NbIotSubcarrierSpacing::SCS_3_75_KHZ;
+}
+
+uint8_t
+NbIotSpec::GetNumSubcarriers(NbIotSubcarrierSpacing scs)
+{
+    switch (scs)
+    {
+    case NbIotSubcarrierSpacing::SCS_15_KHZ:
+        return NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    case NbIotSubcarrierSpacing::SCS_3_75_KHZ:
+        return NB_IOT_NUM_SUBCARRIERS_3_75KHZ;
+    case NbIotSubcarrierSpacing::SCS_1_25_KHZ:
+        return NB_IOT_NUM_SUBCARRIERS_1_25KHZ;
+    }
+    NS_ABORT_MSG("Unsupported NB-IoT subcarrier spacing: " << static_cast<int>(scs));
 }
 
 double
@@ -157,14 +191,33 @@ NbIotSpec::GetNprachCpDurationUs(NbIotNprachFormat format)
 double
 NbIotSpec::GetDataCpDurationUs(NbIotSubcarrierSpacing scs)
 {
-    // 15 kHz normal CP ~ 4.7 us; 3.75 kHz CP = 8.33 us (TS 36.211 Section 10.1.5)
-    return (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 8.33 : 4.7;
+    // 15 kHz normal CP ~ 4.7 us; 3.75 kHz CP = 8.33 us (TS 36.211 Sec. 10.1.5);
+    // 1.25 kHz (NPRACH Format 2) CP = 800.0 us (TS 36.211 Table 10.1.6.1-1).
+    switch (scs)
+    {
+    case NbIotSubcarrierSpacing::SCS_15_KHZ:
+        return 4.7;
+    case NbIotSubcarrierSpacing::SCS_3_75_KHZ:
+        return 8.33;
+    case NbIotSubcarrierSpacing::SCS_1_25_KHZ:
+        return 800.0;
+    }
+    NS_ABORT_MSG("Unsupported NB-IoT subcarrier spacing: " << static_cast<int>(scs));
 }
 
 double
 NbIotSpec::GetScsHz(NbIotSubcarrierSpacing scs)
 {
-    return (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 3750.0 : 15000.0;
+    switch (scs)
+    {
+    case NbIotSubcarrierSpacing::SCS_15_KHZ:
+        return 15000.0;
+    case NbIotSubcarrierSpacing::SCS_3_75_KHZ:
+        return 3750.0;
+    case NbIotSubcarrierSpacing::SCS_1_25_KHZ:
+        return 1250.0;
+    }
+    NS_ABORT_MSG("Unsupported NB-IoT subcarrier spacing: " << static_cast<int>(scs));
 }
 
 double
@@ -275,6 +328,8 @@ NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType orbitType)
     cfgs[0].rsrpThresholdDbm = isGeo ? -120.0 : -114.0;
     cfgs[0].nprachFormat =
         isGeo ? NbIotNprachFormat::NPRACH_FORMAT_2 : NbIotNprachFormat::NPRACH_FORMAT_1;
+    cfgs[0].nprachSubcarrierOffset = 0;
+    cfgs[0].nprachNumSubcarriers = isGeo ? 48 : 16;
     cfgs[0].nprachPeriodicityMs = isGeo ? 320 : 160;
     cfgs[0].nprachRepetitions = isGeo ? 4 : 2;
     cfgs[0].npdcchRepetitions = isGeo ? 4 : 2;
@@ -289,6 +344,8 @@ NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType orbitType)
     cfgs[1].rsrpThresholdDbm = isGeo ? -128.0 : -124.0;
     cfgs[1].nprachFormat =
         isGeo ? NbIotNprachFormat::NPRACH_FORMAT_2 : NbIotNprachFormat::NPRACH_FORMAT_1;
+    cfgs[1].nprachSubcarrierOffset = isGeo ? 48 : 16;
+    cfgs[1].nprachNumSubcarriers = isGeo ? 48 : 16;
     cfgs[1].nprachPeriodicityMs = isGeo ? 640 : 320;
     cfgs[1].nprachRepetitions = isGeo ? 8 : 4;
     cfgs[1].npdcchRepetitions = isGeo ? 8 : 4;
@@ -302,6 +359,8 @@ NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType orbitType)
     // CE2 for NTN: deep margin with single-tone 3.75 kHz (GEO) or 15 kHz (LEO)
     cfgs[2].rsrpThresholdDbm = -155.0;
     cfgs[2].nprachFormat = NbIotNprachFormat::NPRACH_FORMAT_2;
+    cfgs[2].nprachSubcarrierOffset = 96;
+    cfgs[2].nprachNumSubcarriers = 48;
     cfgs[2].nprachPeriodicityMs = 640;
     cfgs[2].nprachRepetitions = 16;
     cfgs[2].npdcchRepetitions = 16;
@@ -365,6 +424,8 @@ operator<<(std::ostream& os, NbIotSubcarrierSpacing scs)
         return os << "15kHz";
     case NbIotSubcarrierSpacing::SCS_3_75_KHZ:
         return os << "3.75kHz";
+    case NbIotSubcarrierSpacing::SCS_1_25_KHZ:
+        return os << "1.25kHz";
     }
     return os << "UNKNOWN";
 }

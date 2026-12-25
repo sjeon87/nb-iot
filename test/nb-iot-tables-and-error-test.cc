@@ -4,19 +4,29 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include "ns3/boolean.h"
 #include "ns3/constant-position-mobility-model.h"
+#include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nb-iot-common.h"
 #include "ns3/nb-iot-error-model.h"
 #include "ns3/nb-iot-helper.h"
 #include "ns3/nb-iot-mac-header.h"
 #include "ns3/nb-iot-mac.h"
+#include "ns3/nb-iot-phy.h"
 #include "ns3/nb-iot-spectrum-signal-parameters.h"
 #include "ns3/nb-iot-spectrum-value-helper.h"
+#include "ns3/node.h"
+#include "ns3/propagation-delay-model.h"
+#include "ns3/propagation-loss-model.h"
 #include "ns3/simulator.h"
 #include "ns3/test.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace ns3;
@@ -128,6 +138,216 @@ struct MacSduRxTracker
         }
         rxPackets++;
         rxBytes += pkt->GetSize();
+    }
+};
+
+/**
+ * @brief RAII guard that disposes tracked ns-3 objects and calls Simulator::Destroy() before
+ * stack-allocated trace observers leave scope.
+ */
+struct SimulatorCleanupGuard
+{
+    std::vector<Ptr<Object>> objects; ///< ns-3 objects to dispose on scope exit
+
+    /**
+     * @brief Register an ns-3 object to be disposed before Simulator::Destroy().
+     *
+     * @param obj Object pointer to track.
+     */
+    void Track(Ptr<Object> obj)
+    {
+        if (obj)
+        {
+            objects.push_back(obj);
+        }
+    }
+
+    ~SimulatorCleanupGuard()
+    {
+        for (auto it = objects.rbegin(); it != objects.rend(); ++it)
+        {
+            if (*it)
+            {
+                (*it)->Dispose();
+            }
+        }
+        objects.clear();
+        Simulator::Destroy();
+    }
+};
+
+/**
+ * @brief Captured over-the-air NPRACH transmission spectrum and timing metadata.
+ */
+struct NprachTxObservation
+{
+    NbIotNprachFormat format{NbIotNprachFormat::NPRACH_FORMAT_0};    ///< NPRACH preamble format
+    NbIotSubcarrierSpacing scs{NbIotSubcarrierSpacing::SCS_3_75_KHZ}; ///< Signaled SCS enum
+    uint32_t preambleId{0};                                          ///< Preamble index
+    uint8_t startTone{0};                                            ///< Active start tone
+    uint8_t numTones{0};                                             ///< Active tone count
+    uint16_t repetitions{0};                                         ///< Repetition count R
+    Time duration{Seconds(0)};                                       ///< Burst air duration
+    uint32_t numBands{0};                                            ///< SpectrumModel band count
+    double firstBandFl{0.0};                                         ///< Lowest band fl (Hz)
+    double lastBandFh{0.0};                                          ///< Highest band fh (Hz)
+    double minBandWidthHz{0.0};                                      ///< Minimum band width (Hz)
+    double maxBandWidthHz{0.0};                                      ///< Maximum band width (Hz)
+    bool bandsContiguous{true};                                      ///< Contiguous band edges
+    uint32_t nonZeroBandCount{0};                                    ///< Active PSD bin count
+    uint32_t onlyNonZeroBandIndex{0};                                ///< Index of active PSD bin
+    double activeBandPsdWPerHz{0.0};                                 ///< Active PSD level (W/Hz)
+    double totalIntegratedPowerW{0.0};                               ///< Integrated TX power (W)
+};
+
+/**
+ * @brief Passive UL SpectrumChannel TxSigParams observer recording NPRACH transmissions.
+ */
+struct NprachTxRecorder
+{
+    std::vector<NprachTxObservation> observations; ///< Recorded NPRACH TX bursts
+
+    /**
+     * @brief Record spectrum metadata for each transmitted NPRACH burst.
+     *
+     * @param params Transmitted SpectrumSignalParameters.
+     */
+    void OnTx(Ptr<SpectrumSignalParameters> params)
+    {
+        auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+        if (!nb || nb->channelType != NbIotChannelType::NPRACH)
+        {
+            return;
+        }
+
+        NprachTxObservation obs;
+        obs.format = nb->nprachFormat;
+        obs.scs = nb->scs;
+        obs.preambleId = nb->preambleId;
+        obs.startTone = nb->startTone;
+        obs.numTones = nb->numTones;
+        obs.repetitions = nb->repetitions;
+        obs.duration = nb->duration;
+
+        if (nb->psd)
+        {
+            auto model = nb->psd->GetSpectrumModel();
+            obs.numBands = static_cast<uint32_t>(model->GetNumBands());
+            auto bandIt = nb->psd->ConstBandsBegin();
+            auto valIt = nb->psd->ConstValuesBegin();
+            double prevFh = 0.0;
+            for (uint32_t i = 0; i < obs.numBands; ++i, ++bandIt, ++valIt)
+            {
+                const double bw = bandIt->fh - bandIt->fl;
+                if (i == 0)
+                {
+                    obs.firstBandFl = bandIt->fl;
+                    obs.minBandWidthHz = bw;
+                    obs.maxBandWidthHz = bw;
+                }
+                else
+                {
+                    if (std::abs(bandIt->fl - prevFh) > 1e-6)
+                    {
+                        obs.bandsContiguous = false;
+                    }
+                    obs.minBandWidthHz = std::min(obs.minBandWidthHz, bw);
+                    obs.maxBandWidthHz = std::max(obs.maxBandWidthHz, bw);
+                }
+                prevFh = bandIt->fh;
+                if (i + 1 == obs.numBands)
+                {
+                    obs.lastBandFh = bandIt->fh;
+                }
+                if (*valIt > 0.0)
+                {
+                    obs.nonZeroBandCount++;
+                    obs.onlyNonZeroBandIndex = i;
+                    obs.activeBandPsdWPerHz = *valIt;
+                }
+            }
+            obs.totalIntegratedPowerW = NbIotSpectrumValueHelper::IntegratePowerWatts(nb->psd);
+        }
+
+        observations.push_back(obs);
+    }
+};
+
+/**
+ * @brief Recorded NbIotEnbPhy NPRACH detection callback event.
+ */
+struct NprachRxEvent
+{
+    uint64_t imsi{0};                                  ///< Detected UE IMSI
+    uint32_t preambleId{0};                            ///< Detected NPRACH preamble ID
+    NbIotCoverageLevel ceLevel{NbIotCoverageLevel::CE0}; ///< Reported CE level
+    double sinrDb{0.0};                                ///< Combined SINR in dB
+    double timingErrUs{0.0};                           ///< Residual timing error in us
+};
+
+/**
+ * @brief Passive observer for NbIotEnbPhy NprachRxCallback deliveries.
+ */
+struct NprachRxObserver
+{
+    std::vector<NprachRxEvent> events; ///< Chronological NPRACH detection callbacks
+
+    /**
+     * @brief Record a detected NPRACH preamble delivered by NbIotEnbPhy.
+     *
+     * @param imsi Sender UE IMSI.
+     * @param preambleId Detected preamble ID.
+     * @param ceLevel Coverage enhancement level.
+     * @param sinrDb Combined SINR in dB.
+     * @param timingErrUs Residual timing error in us.
+     */
+    void OnNprachRx(uint64_t imsi,
+                    uint32_t preambleId,
+                    NbIotCoverageLevel ceLevel,
+                    double sinrDb,
+                    double timingErrUs)
+    {
+        events.push_back({imsi, preambleId, ceLevel, sinrDb, timingErrUs});
+    }
+};
+
+/**
+ * @brief Recorded NbIotEnbPhy RxTrace outcome.
+ */
+struct UlPhyRxOutcome
+{
+    uint16_t rnti{0};                                     ///< Source RNTI
+    NbIotChannelType channelType{NbIotChannelType::NPRACH}; ///< Physical UL channel type
+    double combinedSinrDb{0.0};                           ///< Combined SINR in dB
+    double bler{0.0};                                     ///< Computed error/miss probability
+    bool success{false};                                  ///< Decoding outcome
+};
+
+/**
+ * @brief Passive observer for NbIotEnbPhy RxTrace events.
+ */
+struct UlPhyRxObserver
+{
+    std::vector<UlPhyRxOutcome> outcomes; ///< Chronological RxTrace records
+
+    /**
+     * @brief Record an eNB PHY reception trace outcome.
+     *
+     * @param cellId Cell identifier.
+     * @param rnti Source RNTI.
+     * @param ch Physical channel type.
+     * @param sinrDb Effective combined SINR in dB.
+     * @param bler Computed error or missed-detection probability.
+     * @param success True if decoded or detected successfully.
+     */
+    void OnRx(uint16_t /* cellId */,
+              uint16_t rnti,
+              NbIotChannelType ch,
+              double sinrDb,
+              double bler,
+              bool success)
+    {
+        outcomes.push_back({rnti, ch, sinrDb, bler, success});
     }
 };
 
@@ -586,6 +806,874 @@ class NbIotMacTbsBudgetTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify 3GPP TS 36.211 Table 10.1.6.1-1 NPRACH Format 2 1.25 kHz SCS (144 tones, 19.2 ms),
+ * +4.77 dB noise-bandwidth SNR accuracy, and 144-subcarrier collision pool orthogonality.
+ */
+class NbIotNprachFormat2SpectrumAndSinrTestCase : public TestCase
+{
+  public:
+    NbIotNprachFormat2SpectrumAndSinrTestCase()
+        : TestCase("NB-IoT TS 36.211 Table 10.1.6.1-1 NPRACH Format 2 1.25 kHz SCS (144 tones, "
+                   "19.2 ms), SNR, and collision pool")
+    {
+    }
+
+  private:
+    /**
+     * @brief Verify NPRACH Format 0/1/2 timing constants, Format 2 144-band 1.25 kHz TX PSD
+     * across preambles 0..143 without modulo-48 aliasing, and SpectrumValueHelper 1.25 kHz math.
+     */
+    void VerifyNprachFormat2TxSpectrumAndHelper()
+    {
+        // 3GPP TS 36.211 Table 10.1.6.1-1 static format timing verification:
+        // Format 0: 4 symbol groups * 1.4 ms = 5.6 ms, CP = 66.67 us (3.75 kHz SCS)
+        // Format 1: 4 symbol groups * 1.6 ms = 6.4 ms, CP = 266.67 us (3.75 kHz SCS)
+        // Format 2: 6 symbol groups * 3.2 ms = 19.2 ms, CP = 800.0 us (1.25 kHz SCS)
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachRepetitionDurationMs(NbIotNprachFormat::NPRACH_FORMAT_0),
+            5.6,
+            1e-9,
+            "NPRACH Format 0 repetition duration must be 5.6 ms (4 * 1.4 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachCpDurationUs(NbIotNprachFormat::NPRACH_FORMAT_0),
+            66.67,
+            1e-9,
+            "NPRACH Format 0 CP must be 66.67 us");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachRepetitionDurationMs(NbIotNprachFormat::NPRACH_FORMAT_1),
+            6.4,
+            1e-9,
+            "NPRACH Format 1 repetition duration must be 6.4 ms (4 * 1.6 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachCpDurationUs(NbIotNprachFormat::NPRACH_FORMAT_1),
+            266.67,
+            1e-9,
+            "NPRACH Format 1 CP must be 266.67 us");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachRepetitionDurationMs(NbIotNprachFormat::NPRACH_FORMAT_2),
+            19.2,
+            1e-9,
+            "NPRACH Format 2 repetition duration must be 19.2 ms (6 * 3.2 ms)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::GetNprachCpDurationUs(NbIotNprachFormat::NPRACH_FORMAT_2),
+            800.0,
+            1e-9,
+            "NPRACH Format 2 CP must be 800.0 us");
+
+        NprachTxRecorder recorder;
+
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double txPowerDbm = 23.0;
+        const double expectedPowerW = NbIotSpec::DbmToWatts(txPowerDbm);
+        const double expectedPsd375WPerHz = expectedPowerW / 3750.0;
+        const double expectedPsd125WPerHz = expectedPowerW / 1250.0;
+
+        auto ueNode = CreateObject<Node>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+        ueNode->AggregateObject(ueMob);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        ulChannel->SetPropagationDelayModel(CreateObject<ConstantSpeedPropagationDelayModel>());
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(1);
+        uePhy->SetRaRnti(1);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(txPowerDbm);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetTxChannel(ulChannel);
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(uePhy);
+        cleanup.Track(ulChannel);
+
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&NprachTxRecorder::OnTx, &recorder));
+
+        struct TxSpec
+        {
+            NbIotNprachFormat format;
+            uint32_t preambleId;
+            uint16_t repetitions;
+            uint64_t startMs;
+        };
+
+        const std::array<TxSpec, 10> plan = {{
+            {NbIotNprachFormat::NPRACH_FORMAT_0, 5, 1, 10},
+            {NbIotNprachFormat::NPRACH_FORMAT_1, 12, 1, 40},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 0, 1, 70},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 1, 1, 100},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 47, 1, 130},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 48, 1, 160},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 95, 1, 190},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 100, 1, 220},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 143, 1, 250},
+            {NbIotNprachFormat::NPRACH_FORMAT_2, 73, 4, 280},
+        }};
+
+        std::array<bool, 10> txStarted{};
+        for (size_t i = 0; i < plan.size(); ++i)
+        {
+            Simulator::Schedule(MilliSeconds(plan[i].startMs), [&, i]() {
+                txStarted[i] = uePhy->SendNprachPreamble(plan[i].preambleId,
+                                                         NbIotCoverageLevel::CE0,
+                                                         plan[i].format,
+                                                         plan[i].repetitions,
+                                                         static_cast<uint32_t>(i + 1));
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(400));
+        Simulator::Run();
+
+        for (size_t i = 0; i < plan.size(); ++i)
+        {
+            NS_TEST_ASSERT_MSG_EQ(txStarted[i], true, "Scheduled NPRACH burst must start TX");
+        }
+        NS_TEST_ASSERT_MSG_EQ(recorder.observations.size(),
+                              plan.size(),
+                              "All 10 scheduled NPRACH bursts must be observed on UL channel");
+
+        for (size_t i = 0; i < plan.size(); ++i)
+        {
+            const auto& spec = plan[i];
+            const auto& obs = recorder.observations[i];
+            const bool isFmt2 = (spec.format == NbIotNprachFormat::NPRACH_FORMAT_2);
+            const double expectedScsHz = isFmt2 ? 1250.0 : 3750.0;
+            const uint32_t expectedBands = isFmt2 ? 144u : 48u;
+            const double expectedDurMs =
+                NbIotSpec::GetNprachRepetitionDurationMs(spec.format) * spec.repetitions;
+            const double expectedPsdWPerHz =
+                isFmt2 ? expectedPsd125WPerHz : expectedPsd375WPerHz;
+
+            NS_TEST_EXPECT_MSG_EQ(obs.format, spec.format, "Observed NPRACH format mismatch");
+            NS_TEST_EXPECT_MSG_EQ(obs.preambleId,
+                                  spec.preambleId,
+                                  "Observed NPRACH preambleId mismatch");
+            NS_TEST_EXPECT_MSG_EQ(obs.numTones, 1u, "NPRACH preamble must occupy 1 tone");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.duration.GetSeconds() * 1000.0,
+                                      expectedDurMs,
+                                      1e-6,
+                                      "NPRACH burst duration mismatch");
+            NS_TEST_EXPECT_MSG_EQ_TOL(NbIotSpec::GetScsHz(obs.scs),
+                                      expectedScsHz,
+                                      1e-9,
+                                      "NPRACH signaled SCS must be 1250 Hz for Format 2 and "
+                                      "3750 Hz for Format 0/1");
+            NS_TEST_EXPECT_MSG_EQ_TOL(NbIotSpec::GetBandwidthHz(obs.scs, obs.numTones),
+                                      expectedScsHz,
+                                      1e-9,
+                                      "NPRACH occupied bandwidth must equal 1 * SCS");
+            NS_TEST_EXPECT_MSG_EQ(obs.numBands,
+                                  expectedBands,
+                                  "NPRACH TX SpectrumModel must have 144 bands for Format 2 "
+                                  "and 48 bands for Format 0/1");
+            NS_TEST_EXPECT_MSG_EQ(obs.bandsContiguous,
+                                  true,
+                                  "NPRACH TX SpectrumModel subbands must be contiguous");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.firstBandFl,
+                                      ulFreqHz - 0.5 * NB_IOT_CARRIER_BANDWIDTH_HZ,
+                                      1e-3,
+                                      "NPRACH TX SpectrumModel lower edge must align to PRB");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.lastBandFh,
+                                      ulFreqHz + 0.5 * NB_IOT_CARRIER_BANDWIDTH_HZ,
+                                      1e-3,
+                                      "NPRACH TX SpectrumModel upper edge must align to PRB");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.minBandWidthHz,
+                                      expectedScsHz,
+                                      1e-6,
+                                      "NPRACH TX SpectrumModel min subband width mismatch");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.maxBandWidthHz,
+                                      expectedScsHz,
+                                      1e-6,
+                                      "NPRACH TX SpectrumModel max subband width mismatch");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(obs.startTone),
+                                  spec.preambleId,
+                                  "NPRACH Format 2 startTone must map directly across 0..143 "
+                                  "without modulo-48 aliasing");
+            NS_TEST_EXPECT_MSG_EQ(obs.nonZeroBandCount,
+                                  1u,
+                                  "Single-tone NPRACH TX PSD must excite exactly 1 subband");
+            NS_TEST_EXPECT_MSG_EQ(obs.onlyNonZeroBandIndex,
+                                  spec.preambleId,
+                                  "Active PSD subband index must equal preambleId across 0..143");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                obs.activeBandPsdWPerHz,
+                expectedPsdWPerHz,
+                expectedPsdWPerHz * 1e-6,
+                "Format 2 PSD density must be P_tx / 1250 Hz (3x Format 0/1)");
+            NS_TEST_EXPECT_MSG_EQ_TOL(obs.totalIntegratedPowerW,
+                                      expectedPowerW,
+                                      1e-6,
+                                      "Total NPRACH TX power must conserve 23 dBm");
+        }
+
+        // Direct NbIotSpectrumValueHelper and NbIotSpec verification using observed Format 2 SCS
+        const NbIotSubcarrierSpacing fmt2Scs = recorder.observations[2].scs;
+        std::ostringstream scsStream;
+        scsStream << fmt2Scs;
+        NS_TEST_EXPECT_MSG_NE(scsStream.str(),
+                              "UNKNOWN",
+                              "Format 2 SCS stream formatting must not return UNKNOWN");
+        NS_TEST_EXPECT_MSG_NE(scsStream.str(),
+                              "3.75kHz",
+                              "Format 2 SCS must not map to 3.75kHz");
+        NS_TEST_EXPECT_MSG_NE(scsStream.str(),
+                              "15kHz",
+                              "Format 2 SCS must not map to 15kHz");
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(NbIotSpec::GetBandwidthHz(fmt2Scs, 144),
+                                  NB_IOT_CARRIER_BANDWIDTH_HZ,
+                                  1e-6,
+                                  "144 tones of 1.25 kHz SCS must span 180 kHz PRB");
+
+        auto m125 = NbIotSpectrumValueHelper::GetSpectrumModel(ulFreqHz, fmt2Scs);
+        NS_TEST_ASSERT_MSG_NE(m125, nullptr, "Format 2 SpectrumModel must not be null");
+        NS_TEST_EXPECT_MSG_EQ(m125->GetNumBands(),
+                              144u,
+                              "1.25 kHz PRB SpectrumModel must have 144 subcarriers");
+
+        auto txPsd100 =
+            NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(ulFreqHz, fmt2Scs, 23.0, 100, 1);
+        NS_TEST_EXPECT_MSG_EQ(txPsd100->GetValuesN(),
+                              144u,
+                              "Format 2 TX PSD must have 144 subcarriers");
+        NS_TEST_EXPECT_MSG_EQ_TOL(NbIotSpectrumValueHelper::IntegratePowerWatts(txPsd100, 100, 1),
+                                  expectedPowerW,
+                                  1e-6,
+                                  "Format 2 TX PSD tone 100 must integrate to 23 dBm");
+        NS_TEST_EXPECT_MSG_EQ_TOL(NbIotSpectrumValueHelper::IntegratePowerWatts(txPsd100),
+                                  expectedPowerW,
+                                  1e-6,
+                                  "Format 2 TX PSD total power must integrate to 23 dBm");
+
+        auto noise125 =
+            NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(ulFreqHz, fmt2Scs, 5.0);
+        auto noise375 = NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(
+            ulFreqHz,
+            NbIotSubcarrierSpacing::SCS_3_75_KHZ,
+            5.0);
+        NS_TEST_EXPECT_MSG_EQ(noise125->GetValuesN(),
+                              144u,
+                              "Format 2 noise PSD must have 144 subcarriers");
+
+        const double expectedNoise125Dbm = -174.0 + 5.0 + 10.0 * std::log10(1250.0);
+        const double expectedNoise180kDbm = -174.0 + 5.0 + 10.0 * std::log10(180000.0);
+        const double tone0NoiseW = NbIotSpectrumValueHelper::IntegratePowerWatts(noise125, 0, 1);
+        const double tone100NoiseW =
+            NbIotSpectrumValueHelper::IntegratePowerWatts(noise125, 100, 1);
+        const double tone143NoiseW =
+            NbIotSpectrumValueHelper::IntegratePowerWatts(noise125, 143, 1);
+        const double tone0Noise375W = NbIotSpectrumValueHelper::IntegratePowerWatts(noise375, 0, 1);
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::WattsToDbm(tone0NoiseW),
+            expectedNoise125Dbm,
+            1e-3,
+            "Format 2 single-tone noise (tone 0) must integrate over 1.25 kHz");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::WattsToDbm(tone100NoiseW),
+            expectedNoise125Dbm,
+            1e-3,
+            "Format 2 single-tone noise (tone 100) must integrate over 1.25 kHz");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::WattsToDbm(tone143NoiseW),
+            expectedNoise125Dbm,
+            1e-3,
+            "Format 2 single-tone noise (tone 143) must integrate over 1.25 kHz");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            NbIotSpec::WattsToDbm(NbIotSpectrumValueHelper::IntegratePowerWatts(noise125)),
+            expectedNoise180kDbm,
+            1e-3,
+            "Full-PRB 1.25 kHz noise PSD must still integrate to 180 kHz thermal noise");
+        NS_TEST_EXPECT_MSG_EQ_TOL(tone0Noise375W / std::max(tone0NoiseW, 1e-30),
+                                  3.0,
+                                  1e-6,
+                                  "3.75 kHz single-tone noise power must be exactly 3x 1.25 kHz "
+                                  "(4.7712 dB)");
+    }
+
+    /**
+     * @brief Verify NbIotEnbPhy receives NPRACH Format 2 with 1.25 kHz noise integration
+     * (+4.7712 dB higher SNR than Format 0/1), handles dynamic NoiseFigureDb updates across all
+     * 144 tones, preserves NPUSCH F1/F2 UL SNR, and avoids the -4.77 dB missed-detection penalty.
+     */
+    void VerifyNprachFormat2EnbRxSnrAndUlRegression()
+    {
+        UlPhyRxObserver rxTraceObs;
+        NprachRxObserver nprachObs;
+
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double txPowerDbm = 23.0;
+        constexpr double baseNfDb = 5.0;
+        constexpr double updatedNfDb = 8.0;
+        constexpr double targetFmt0SinrDb = 5.0;
+        const double scsGainDb = 10.0 * std::log10(3.0); // +4.7712125 dB
+        const double targetFmt2SinrDb = targetFmt0SinrDb + scsGainDb;
+
+        const double noise375Dbm =
+            NB_IOT_THERMAL_NOISE_DBM_HZ + baseNfDb + 10.0 * std::log10(3750.0);
+        const double highSnrLossDb = txPowerDbm - (noise375Dbm + targetFmt0SinrDb);
+        // Low-SNR regime: Format 0/1 = -12.0 dB (95.3% miss), Format 2 = -7.23 dB (1.5% miss)
+        const double lowSnrLossDb = txPowerDbm - (noise375Dbm - 12.0);
+
+        auto enbNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+        enbNode->AggregateObject(enbMob);
+        ueNode->AggregateObject(ueMob);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto lossModel = CreateObject<MatrixPropagationLossModel>();
+        lossModel->SetDefaultLoss(highSnrLossDb);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(lossModel);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetNoiseFigureDb(baseNfDb);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(950);
+        enbPhy->StartOperation();
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(1);
+        uePhy->SetRnti(1001);
+        uePhy->SetRaRnti(1);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(txPowerDbm);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetTxChannel(ulChannel);
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbPhy);
+        cleanup.Track(uePhy);
+        cleanup.Track(ulChannel);
+
+        enbPhy->TraceConnectWithoutContext("RxTrace",
+                                           MakeCallback(&UlPhyRxObserver::OnRx, &rxTraceObs));
+        enbPhy->SetNprachRxCallback(MakeCallback(&NprachRxObserver::OnNprachRx, &nprachObs));
+
+        // Verify eNB UL RX SpectrumModel resolves the 1.25 kHz (144-subcarrier) grid
+        auto enbRxModel = enbPhy->GetRxSpectrumModel();
+        NS_TEST_ASSERT_MSG_NE(enbRxModel, nullptr, "eNB RX SpectrumModel must be initialized");
+        NS_TEST_EXPECT_MSG_EQ(enbRxModel->GetNumBands(),
+                              144u,
+                              "eNB UL RX SpectrumModel must resolve 144 subcarriers (1.25 kHz)");
+
+        std::array<bool, 14> txOk{};
+
+        // 0: NPRACH Format 0 (3.75 kHz, R=1) -> +5.00 dB
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            txOk[0] = uePhy->SendNprachPreamble(5,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_0,
+                                                1,
+                                                1);
+        });
+        // 1: NPRACH Format 1 (3.75 kHz, R=1) -> +5.00 dB
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            txOk[1] = uePhy->SendNprachPreamble(12,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_1,
+                                                1,
+                                                2);
+        });
+        // 2: NPRACH Format 2 (1.25 kHz, tone 0, R=1) -> +9.7712 dB
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            txOk[2] = uePhy->SendNprachPreamble(0,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                1,
+                                                3);
+        });
+        // 3: NPRACH Format 2 (1.25 kHz, tone 100, R=1) -> +9.7712 dB
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            txOk[3] = uePhy->SendNprachPreamble(100,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                1,
+                                                4);
+        });
+        // 4: NPRACH Format 2 (1.25 kHz, tone 143, R=1) -> +9.7712 dB
+        Simulator::Schedule(MilliSeconds(130), [&]() {
+            txOk[4] = uePhy->SendNprachPreamble(143,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                1,
+                                                5);
+        });
+        // 5: NPRACH Format 2 (1.25 kHz, tone 73, R=4) -> +9.7712 + 10*log10(4^0.90) dB
+        Simulator::Schedule(MilliSeconds(160), [&]() {
+            txOk[5] = uePhy->SendNprachPreamble(73,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                4,
+                                                6);
+        });
+
+        // Dynamic NoiseFigureDb update (5.0 -> 8.0 dB): verifies NbIotPhy::SetNoiseFigureDb
+        // preserves the 144-band 1.25 kHz UL noise PSD for both low (0) and high (100) tones.
+        Simulator::Schedule(MilliSeconds(260),
+                            &NbIotPhy::SetNoiseFigureDb,
+                            enbPhy,
+                            updatedNfDb);
+        // 6: NPRACH Format 2 (tone 0, R=1, NF=8 dB) -> +6.7712 dB
+        Simulator::Schedule(MilliSeconds(270), [&]() {
+            txOk[6] = uePhy->SendNprachPreamble(0,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                1,
+                                                7);
+        });
+        // 7: NPRACH Format 2 (tone 100, R=1, NF=8 dB) -> +6.7712 dB
+        Simulator::Schedule(MilliSeconds(300), [&]() {
+            txOk[7] = uePhy->SendNprachPreamble(100,
+                                                NbIotCoverageLevel::CE0,
+                                                NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                1,
+                                                8);
+        });
+
+        // Restore NF=5.0 dB and verify NPUSCH Format 1/2 UL SNR regression on 144-band RX grid
+        Simulator::Schedule(MilliSeconds(330), &NbIotPhy::SetNoiseFigureDb, enbPhy, baseNfDb);
+
+        auto makeUlDci = [](NbIotSubcarrierSpacing scs, uint8_t startTone, uint8_t numTones) {
+            NbIotDci dci;
+            dci.format = NbIotDciFormat::DCI_N0;
+            dci.rnti = 1001;
+            dci.mcs = 0;
+            dci.resourceIndex = 0;
+            dci.scs = scs;
+            dci.startSubcarrier = startTone;
+            dci.numTones = numTones;
+            dci.repetitions = 1;
+            dci.isMsg3 = false;
+            dci.tbsBits = NbIotSpec::GetUlTbsBits(0, 0);
+            return dci;
+        };
+
+        // 8: NPUSCH F1 3.75 kHz 1-tone (32 ms) -> +5.00 dB
+        Simulator::Schedule(MilliSeconds(340), [&]() {
+            txOk[8] = uePhy->SendNpuschF1(makeUlDci(NbIotSubcarrierSpacing::SCS_3_75_KHZ, 20, 1),
+                                          Create<Packet>(2));
+        });
+        // 9: NPUSCH F1 15 kHz 1-tone (8 ms) -> 5.0 - 10*log10(4) = -1.0206 dB
+        Simulator::Schedule(MilliSeconds(390), [&]() {
+            txOk[9] = uePhy->SendNpuschF1(makeUlDci(NbIotSubcarrierSpacing::SCS_15_KHZ, 5, 1),
+                                          Create<Packet>(2));
+        });
+        // 10: NPUSCH F1 15 kHz 12-tone (1 ms) -> 5.0 - 10*log10(48) = -11.8124 dB
+        Simulator::Schedule(MilliSeconds(420), [&]() {
+            txOk[10] = uePhy->SendNpuschF1(makeUlDci(NbIotSubcarrierSpacing::SCS_15_KHZ, 0, 12),
+                                           Create<Packet>(2));
+        });
+        // 11: NPUSCH F2 3.75 kHz 1-tone (8 ms) -> +5.00 dB
+        Simulator::Schedule(MilliSeconds(450), [&]() {
+            txOk[11] =
+                uePhy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_3_75_KHZ, 10);
+        });
+        // 12: NPUSCH F2 15 kHz 1-tone (2 ms) -> -1.0206 dB
+        Simulator::Schedule(MilliSeconds(480), [&]() {
+            txOk[12] = uePhy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_15_KHZ, 3);
+        });
+
+        // 13: Low-SNR detection-regime check (-12 dB at 3.75 kHz -> -7.23 dB at 1.25 kHz)
+        Simulator::Schedule(MilliSeconds(500),
+                            &MatrixPropagationLossModel::SetDefaultLoss,
+                            lossModel,
+                            lowSnrLossDb);
+        Simulator::Schedule(MilliSeconds(510), [&]() {
+            txOk[13] = uePhy->SendNprachPreamble(60,
+                                                 NbIotCoverageLevel::CE2,
+                                                 NbIotNprachFormat::NPRACH_FORMAT_2,
+                                                 1,
+                                                 9);
+        });
+
+        Simulator::Stop(MilliSeconds(560));
+        Simulator::Run();
+
+        for (size_t i = 0; i < txOk.size(); ++i)
+        {
+            NS_TEST_ASSERT_MSG_EQ(txOk[i], true, "Scheduled UL burst must transmit cleanly");
+        }
+        NS_TEST_ASSERT_MSG_EQ(rxTraceObs.outcomes.size(),
+                              14u,
+                              "eNB PHY must record RxTrace outcomes for all 14 UL bursts");
+
+        // NPRACH Format 0 and Format 1 baseline at 3.75 kHz
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[0].combinedSinrDb,
+                                  targetFmt0SinrDb,
+                                  0.05,
+                                  "NPRACH Format 0 SNR must match 3.75 kHz thermal noise");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[1].combinedSinrDb,
+                                  targetFmt0SinrDb,
+                                  0.05,
+                                  "NPRACH Format 1 SNR must match 3.75 kHz thermal noise");
+
+        // NPRACH Format 2 at tones 0, 100, 143: exact +4.7712 dB gain over Format 0/1
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[2].combinedSinrDb,
+                                  targetFmt2SinrDb,
+                                  0.05,
+                                  "NPRACH Format 2 (tone 0) SNR must integrate 1.25 kHz noise");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[2].combinedSinrDb -
+                                      rxTraceObs.outcomes[0].combinedSinrDb,
+                                  scsGainDb,
+                                  0.05,
+                                  "Format 2 must achieve +4.7712 dB higher SNR than Format 0");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[2].combinedSinrDb -
+                                      rxTraceObs.outcomes[1].combinedSinrDb,
+                                  scsGainDb,
+                                  0.05,
+                                  "Format 2 must achieve +4.7712 dB higher SNR than Format 1");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[3].combinedSinrDb,
+                                  targetFmt2SinrDb,
+                                  0.05,
+                                  "NPRACH Format 2 (tone 100) SNR must integrate 1.25 kHz noise");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[4].combinedSinrDb,
+                                  targetFmt2SinrDb,
+                                  0.05,
+                                  "NPRACH Format 2 (tone 143) SNR must integrate 1.25 kHz noise");
+
+        const double expectedFmt2R4SinrDb =
+            targetFmt2SinrDb + 10.0 * std::log10(std::pow(4.0, 0.90));
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[5].combinedSinrDb,
+                                  expectedFmt2R4SinrDb,
+                                  0.05,
+                                  "NPRACH Format 2 R=4 combined SNR must stack on 1.25 kHz SNR");
+
+        // Dynamic SetNoiseFigureDb(8.0) check (-3.0 dB SNR shift on tones 0 and 100)
+        const double expectedUpdatedNfSinrDb = targetFmt2SinrDb - (updatedNfDb - baseNfDb);
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rxTraceObs.outcomes[6].combinedSinrDb,
+            expectedUpdatedNfSinrDb,
+            0.05,
+            "Format 2 (tone 0) SNR must reflect updated 8 dB NF on 1.25 kHz grid");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rxTraceObs.outcomes[7].combinedSinrDb,
+            expectedUpdatedNfSinrDb,
+            0.05,
+            "Format 2 (tone 100) SNR must reflect updated 8 dB NF on 1.25 kHz grid");
+
+        // UL NPUSCH Format 1 and Format 2 regression checks on 144-band eNB RX grid
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[8].combinedSinrDb,
+                                  targetFmt0SinrDb,
+                                  0.05,
+                                  "NPUSCH F1 3.75 kHz 1-tone SNR must remain exact");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[9].combinedSinrDb,
+                                  targetFmt0SinrDb - 10.0 * std::log10(4.0),
+                                  0.05,
+                                  "NPUSCH F1 15 kHz 1-tone SNR must remain exact");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[10].combinedSinrDb,
+                                  targetFmt0SinrDb - 10.0 * std::log10(48.0),
+                                  0.05,
+                                  "NPUSCH F1 15 kHz 12-tone SNR must remain exact");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[11].combinedSinrDb,
+                                  targetFmt0SinrDb,
+                                  0.05,
+                                  "NPUSCH F2 3.75 kHz 1-tone SNR must remain exact");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxTraceObs.outcomes[12].combinedSinrDb,
+                                  targetFmt0SinrDb - 10.0 * std::log10(4.0),
+                                  0.05,
+                                  "NPUSCH F2 15 kHz 1-tone SNR must remain exact");
+
+        // Low-SNR detection-regime check: -12 dB at 3.75 kHz is -7.23 dB at 1.25 kHz (<2% miss)
+        const double expectedLowSnrFmt2Db = -12.0 + scsGainDb;
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            rxTraceObs.outcomes[13].combinedSinrDb,
+            expectedLowSnrFmt2Db,
+            0.05,
+            "Low-SNR Format 2 must not suffer -4.77 dB distortion from 3.75 kHz noise");
+        NS_TEST_EXPECT_MSG_LT(
+            rxTraceObs.outcomes[13].bler,
+            0.02,
+            "Low-SNR Format 2 miss probability at -7.23 dB must be < 2% (not 95% from -12 dB)");
+
+        // Verify high-SNR NPRACH callbacks delivered intact preamble IDs across 0..143
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(nprachObs.events.size(),
+                                    8u,
+                                    "All 8 high-SNR NPRACH preambles must trigger callback");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[0].preambleId, 5u, "Callback 0 preambleId");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[1].preambleId, 12u, "Callback 1 preambleId");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[2].preambleId, 0u, "Callback 2 preambleId");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[3].preambleId, 100u, "Callback 3 preambleId");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[4].preambleId, 143u, "Callback 4 preambleId");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.events[5].preambleId, 73u, "Callback 5 preambleId");
+    }
+
+    /**
+     * @brief Verify the full 144-subcarrier NPRACH Format 2 collision pool at NbIotEnbPhy:
+     * adjacent 1.25 kHz tones within a 3.75 kHz bin, modulo-48 congruent tones, and top-of-band
+     * tones are mutually orthogonal with zero interference, while duplicate high tones collide.
+     */
+    void VerifyNprachFormat2Full144ToneCollisionPool()
+    {
+        NprachRxObserver nprachObs;
+
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double txPowerDbm = 23.0;
+        constexpr double enbNfDb = 5.0;
+        constexpr double targetFmt2SinrDb = 15.0;
+        const double noise125Dbm =
+            NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb + 10.0 * std::log10(1250.0);
+        const double lossDb = txPowerDbm - (noise125Dbm + targetFmt2SinrDb);
+
+        auto enbNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        enbNode->AggregateObject(enbMob);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto lossModel = CreateObject<MatrixPropagationLossModel>();
+        lossModel->SetDefaultLoss(lossDb);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(lossModel);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetAttribute("NprachCaptureEnabled", BooleanValue(false));
+        enbPhy->SetCellId(1);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(960);
+        enbPhy->StartOperation();
+
+        std::array<Ptr<Node>, 3> ueNodes;
+        std::array<Ptr<NbIotUePhy>, 3> uePhys;
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbPhy);
+        cleanup.Track(ulChannel);
+
+        for (uint32_t i = 0; i < 3; ++i)
+        {
+            ueNodes[i] = CreateObject<Node>();
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+            ueNodes[i]->AggregateObject(ueMob);
+
+            uePhys[i] = CreateObject<NbIotUePhy>();
+            uePhys[i]->SetCellId(1);
+            uePhys[i]->SetImsi(i + 1);
+            uePhys[i]->SetRaRnti(static_cast<uint16_t>(i + 1));
+            uePhys[i]->SetUlCenterFrequencyHz(ulFreqHz);
+            uePhys[i]->SetTxPowerDbm(txPowerDbm);
+            uePhys[i]->SetMobility(ueMob);
+            uePhys[i]->SetTxChannel(ulChannel);
+            cleanup.Track(uePhys[i]);
+        }
+
+        enbPhy->SetNprachRxCallback(MakeCallback(&NprachRxObserver::OnNprachRx, &nprachObs));
+
+        size_t rxCountP1 = 0;
+        uint64_t collP1 = 0;
+        size_t rxCountP2 = 0;
+        uint64_t collP2 = 0;
+        size_t rxCountP3 = 0;
+        uint64_t collP3 = 0;
+        size_t rxCountP4 = 0;
+        uint64_t collP4 = 0;
+        size_t rxCountP5 = 0;
+        uint64_t collP5 = 0;
+
+        // Phase 1 (t=10 ms): Adjacent 1.25 kHz tones inside a single 3.75 kHz bin (0, 1, 2)
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            uePhys[0]->SendNprachPreamble(0,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          1);
+            uePhys[1]->SendNprachPreamble(1,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          1);
+            uePhys[2]->SendNprachPreamble(2,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          1);
+        });
+        Simulator::Schedule(MilliSeconds(45), [&]() {
+            rxCountP1 = nprachObs.events.size();
+            collP1 = enbPhy->GetNprachCollisionCount();
+        });
+
+        // Phase 2 (t=60 ms): Modulo-48 congruent tones (10, 58=10+48, 106=10+96)
+        Simulator::Schedule(MilliSeconds(60), [&]() {
+            uePhys[0]->SendNprachPreamble(10,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          2);
+            uePhys[1]->SendNprachPreamble(58,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          2);
+            uePhys[2]->SendNprachPreamble(106,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          2);
+        });
+        Simulator::Schedule(MilliSeconds(95), [&]() {
+            rxCountP2 = nprachObs.events.size();
+            collP2 = enbPhy->GetNprachCollisionCount();
+        });
+
+        // Phase 3 (t=110 ms): Top-of-band tones (141, 142, 143)
+        Simulator::Schedule(MilliSeconds(110), [&]() {
+            uePhys[0]->SendNprachPreamble(141,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          3);
+            uePhys[1]->SendNprachPreamble(142,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          3);
+            uePhys[2]->SendNprachPreamble(143,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          3);
+        });
+        Simulator::Schedule(MilliSeconds(145), [&]() {
+            rxCountP3 = nprachObs.events.size();
+            collP3 = enbPhy->GetNprachCollisionCount();
+        });
+
+        // Phase 4 (t=160 ms): Same-preamble collision on tone 99 (UE0+UE1), while UE2 uses
+        // adjacent tone 100 in the same 3.75 kHz bin (bin 33) without collision or interference
+        Simulator::Schedule(MilliSeconds(160), [&]() {
+            uePhys[0]->SendNprachPreamble(99,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          4);
+            uePhys[1]->SendNprachPreamble(99,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          4);
+            uePhys[2]->SendNprachPreamble(100,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          4);
+        });
+        Simulator::Schedule(MilliSeconds(195), [&]() {
+            rxCountP4 = nprachObs.events.size();
+            collP4 = enbPhy->GetNprachCollisionCount();
+        });
+
+        // Phase 5 (t=210 ms): Same-preamble collision on highest Format 2 tone 143 (UE0+UE1)
+        Simulator::Schedule(MilliSeconds(210), [&]() {
+            uePhys[0]->SendNprachPreamble(143,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          5);
+            uePhys[1]->SendNprachPreamble(143,
+                                          NbIotCoverageLevel::CE0,
+                                          NbIotNprachFormat::NPRACH_FORMAT_2,
+                                          1,
+                                          5);
+        });
+        Simulator::Schedule(MilliSeconds(245), [&]() {
+            rxCountP5 = nprachObs.events.size();
+            collP5 = enbPhy->GetNprachCollisionCount();
+        });
+
+        Simulator::Stop(MilliSeconds(260));
+        Simulator::Run();
+
+        // Phase 1 assertions: tones 0, 1, 2 must all be detected cleanly with zero interference
+        NS_TEST_EXPECT_MSG_EQ(collP1,
+                              0u,
+                              "Adjacent Format 2 tones (0, 1, 2) must not collide");
+        NS_TEST_EXPECT_MSG_EQ(rxCountP1,
+                              3u,
+                              "All 3 adjacent Format 2 tones (0, 1, 2) must be detected");
+
+        // Phase 2 assertions: tones 10, 58, 106 must not alias modulo 48
+        NS_TEST_EXPECT_MSG_EQ(collP2,
+                              0u,
+                              "Modulo-48 congruent Format 2 tones (10, 58, 106) must not collide");
+        NS_TEST_EXPECT_MSG_EQ(rxCountP2,
+                              6u,
+                              "All 3 modulo-48 congruent Format 2 tones must be detected");
+
+        // Phase 3 assertions: top tones 141, 142, 143 must all be detected cleanly
+        NS_TEST_EXPECT_MSG_EQ(collP3,
+                              0u,
+                              "Top Format 2 tones (141, 142, 143) must not collide");
+        NS_TEST_EXPECT_MSG_EQ(rxCountP3,
+                              9u,
+                              "All 3 top Format 2 tones (141, 142, 143) must be detected");
+
+        // Phase 4 assertions: duplicate tone 99 collides, adjacent tone 100 succeeds cleanly
+        NS_TEST_EXPECT_MSG_EQ(collP4,
+                              2u,
+                              "Simultaneous duplicate Format 2 preamble 99 must collide");
+        NS_TEST_EXPECT_MSG_EQ(rxCountP4,
+                              10u,
+                              "Adjacent Format 2 preamble 100 must succeed alongside colliding 99");
+
+        // Phase 5 assertions: duplicate tone 143 collides cleanly
+        NS_TEST_EXPECT_MSG_EQ(collP5,
+                              4u,
+                              "Simultaneous duplicate Format 2 preamble 143 must collide");
+        NS_TEST_EXPECT_MSG_EQ(rxCountP5,
+                              10u,
+                              "Colliding Format 2 preamble 143 must not be delivered");
+
+        // Every single non-colliding detection across Phases 1-4 must have exact +15.0 dB thermal
+        // SNR, proving zero co-channel interference across adjacent and mod-48 congruent tones.
+        NS_TEST_ASSERT_MSG_EQ(nprachObs.events.size(),
+                              10u,
+                              "Exactly 10 non-colliding Format 2 preambles must be detected");
+        const std::array<uint32_t, 10> expectedPreambles =
+            {0, 1, 2, 10, 58, 106, 141, 142, 143, 100};
+        for (size_t i = 0; i < expectedPreambles.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(nprachObs.events[i].preambleId,
+                                  expectedPreambles[i],
+                                  "Detected Format 2 preamble ID mismatch");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                nprachObs.events[i].sinrDb,
+                targetFmt2SinrDb,
+                0.05,
+                "Orthogonal Format 2 preamble must achieve exact +15.0 dB thermal SNR "
+                "with zero adjacent-tone or modulo-48 interference");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyNprachFormat2TxSpectrumAndHelper();
+        VerifyNprachFormat2EnbRxSnrAndUlRegression();
+        VerifyNprachFormat2Full144ToneCollisionPool();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for NB-IoT 3GPP tables, spectrum helper, and PHY error model.
  */
 class NbIotTablesAndErrorTestSuite : public TestSuite
@@ -597,6 +1685,7 @@ class NbIotTablesAndErrorTestSuite : public TestSuite
         AddTestCase(new NbIotTablesAndSpectrumTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotErrorModelTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotMacTbsBudgetTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new NbIotNprachFormat2SpectrumAndSinrTestCase(), TestCase::Duration::QUICK);
     }
 };
 

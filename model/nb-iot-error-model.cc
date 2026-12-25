@@ -254,7 +254,7 @@ NbIotErrorModel::ComputeErrorProbability(NbIotChannelType channelType,
     double cpUs = NbIotSpec::GetDataCpDurationUs(scs);
     if (channelType == NbIotChannelType::NPRACH)
     {
-        scsHz = (nprachFormat == NbIotNprachFormat::NPRACH_FORMAT_2) ? 1250.0 : 3750.0;
+        scsHz = NbIotSpec::GetScsHz(NbIotSpec::GetNprachScs(nprachFormat));
         cpUs = NbIotSpec::GetNprachCpDurationUs(nprachFormat);
     }
 

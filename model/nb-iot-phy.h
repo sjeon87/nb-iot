@@ -283,6 +283,8 @@ class NbIotPhy : public SpectrumPhy
     Ptr<AntennaModel> m_antenna;             ///< AntennaModel
     Ptr<SpectrumModel> m_rxSpectrumModel;    ///< RX SpectrumModel
     Ptr<SpectrumValue> m_noisePsd;           ///< Thermal noise PSD (W/Hz)
+    double m_rxCenterFreqHz;                 ///< Active RX carrier center frequency (Hz)
+    NbIotSubcarrierSpacing m_rxScs;          ///< Active RX SpectrumModel subcarrier spacing
     Ptr<NbIotErrorModel> m_errorModel;       ///< L2S error model
     Ptr<NbIotNtnModel> m_ntnModel;           ///< Optional NTN model
     uint16_t m_cellId;                       ///< Cell ID
@@ -572,7 +574,8 @@ class NbIotUePhy : public NbIotPhy
     /**
      * @brief Transmit an NPRACH preamble burst (Msg1).
      *
-     * @param preambleId Selected NPRACH subcarrier/preamble index (0..47).
+     * @param preambleId Selected NPRACH subcarrier/preamble index (0..47 for Format 0/1,
+     * 0..143 for Format 2).
      * @param ceLevel Selected coverage enhancement level.
      * @param format NPRACH preamble format.
      * @param repetitions Number of preamble repetitions.

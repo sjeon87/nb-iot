@@ -90,6 +90,8 @@ NbIotPhy::NbIotPhy()
       m_antenna(CreateObject<IsotropicAntennaModel>()),
       m_rxSpectrumModel(nullptr),
       m_noisePsd(nullptr),
+      m_rxCenterFreqHz(925.0e6),
+      m_rxScs(NbIotSubcarrierSpacing::SCS_15_KHZ),
       m_errorModel(CreateObject<NbIotErrorModel>()),
       m_ntnModel(nullptr),
       m_cellId(1),
@@ -274,14 +276,9 @@ NbIotPhy::SetNoiseFigureDb(double noiseFigureDb)
     m_noiseFigureDb = noiseFigureDb;
     if (m_rxSpectrumModel)
     {
-        NbIotSubcarrierSpacing scs =
-            (m_rxSpectrumModel->GetNumBands() == NB_IOT_NUM_SUBCARRIERS_3_75KHZ)
-                ? NbIotSubcarrierSpacing::SCS_3_75_KHZ
-                : NbIotSubcarrierSpacing::SCS_15_KHZ;
-        double fc = (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? m_ulCenterFreqHz
-                                                                  : m_dlCenterFreqHz;
-        m_noisePsd =
-            NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(fc, scs, m_noiseFigureDb);
+        m_noisePsd = NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(m_rxCenterFreqHz,
+                                                                               m_rxScs,
+                                                                               m_noiseFigureDb);
     }
 }
 
@@ -323,6 +320,8 @@ NbIotPhy::SetState(NbIotPhyState newState)
 void
 NbIotPhy::UpdateRxSpectrumModel(double rxCenterFreqHz, NbIotSubcarrierSpacing rxScs)
 {
+    m_rxCenterFreqHz = rxCenterFreqHz;
+    m_rxScs = rxScs;
     m_rxSpectrumModel = NbIotSpectrumValueHelper::GetSpectrumModel(rxCenterFreqHz, rxScs);
     m_noisePsd = NbIotSpectrumValueHelper::CreateNoisePowerSpectralDensity(rxCenterFreqHz,
                                                                            rxScs,
@@ -337,25 +336,33 @@ NbIotPhy::MapSignalBandsToRxGrid(NbIotSubcarrierSpacing sigScs,
                                  uint8_t& outStartBand,
                                  uint8_t& outNumBands)
 {
-    if (sigScs == rxScs)
+    const int sigBands = NbIotSpec::GetNumSubcarriers(sigScs);
+    const int rxBands = NbIotSpec::GetNumSubcarriers(rxScs);
+    const int clampedStart = std::min<int>(sigStartTone, sigBands - 1);
+    const int clampedNum = std::clamp<int>(sigNumTones, 1, sigBands - clampedStart);
+
+    if (sigBands == rxBands)
     {
-        outStartBand = sigStartTone;
-        outNumBands = std::max<uint8_t>(1, sigNumTones);
+        outStartBand = static_cast<uint8_t>(clampedStart);
+        outNumBands = static_cast<uint8_t>(clampedNum);
         return;
     }
-    if (sigScs == NbIotSubcarrierSpacing::SCS_15_KHZ &&
-        rxScs == NbIotSubcarrierSpacing::SCS_3_75_KHZ)
+
+    if (rxBands > sigBands)
     {
-        outStartBand = static_cast<uint8_t>(std::min<int>(sigStartTone * 4, 47));
-        outNumBands = static_cast<uint8_t>(std::min<int>(std::max<int>(1, sigNumTones) * 4,
-                                                         48 - outStartBand));
+        const int ratio = rxBands / sigBands;
+        const int rxStart = std::min<int>(clampedStart * ratio, rxBands - 1);
+        const int rxNum = std::min<int>(clampedNum * ratio, rxBands - rxStart);
+        outStartBand = static_cast<uint8_t>(rxStart);
+        outNumBands = static_cast<uint8_t>(std::max<int>(1, rxNum));
         return;
     }
-    // 3.75 kHz signal on 15 kHz RX grid
-    outStartBand = static_cast<uint8_t>(std::min<int>(sigStartTone / 4, 11));
-    uint8_t endTone =
-        static_cast<uint8_t>(std::min<int>((sigStartTone + sigNumTones + 3) / 4, 12));
-    outNumBands = std::max<uint8_t>(1, endTone - outStartBand);
+
+    const int ratio = sigBands / rxBands;
+    const int rxStart = std::min<int>(clampedStart / ratio, rxBands - 1);
+    const int rxEnd = std::min<int>((clampedStart + clampedNum + ratio - 1) / ratio, rxBands);
+    outStartBand = static_cast<uint8_t>(rxStart);
+    outNumBands = static_cast<uint8_t>(std::max<int>(1, rxEnd - rxStart));
 }
 
 double
@@ -451,7 +458,8 @@ NbIotEnbPhy::NbIotEnbPhy()
     NS_LOG_FUNCTION(this);
     m_txPowerDbm = 43.0;
     m_noiseFigureDb = 5.0;
-    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+    // 1.25 kHz (144 tones) is the finest UL grid and divides 3.75 kHz (3x) and 15 kHz (12x)
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_1_25_KHZ);
 }
 
 NbIotEnbPhy::~NbIotEnbPhy()
@@ -496,7 +504,7 @@ void
 NbIotEnbPhy::SetUlCenterFrequencyHz(double freqHz)
 {
     NbIotPhy::SetUlCenterFrequencyHz(freqHz);
-    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_1_25_KHZ);
 }
 
 void
@@ -507,7 +515,7 @@ NbIotEnbPhy::StartOperation()
         return;
     }
     m_operationStarted = true;
-    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_3_75_KHZ);
+    UpdateRxSpectrumModel(m_ulCenterFreqHz, NbIotSubcarrierSpacing::SCS_1_25_KHZ);
     if (m_rxChannel)
     {
         m_rxChannel->AddRx(this);
@@ -713,17 +721,18 @@ NbIotEnbPhy::StartRx(Ptr<SpectrumSignalParameters> params)
     MapSignalBandsToRxGrid(nbParams->scs,
                            nbParams->startTone,
                            nbParams->numTones,
-                           NbIotSubcarrierSpacing::SCS_3_75_KHZ,
+                           m_rxScs,
                            rx.rxStartBand,
                            rx.rxNumBands);
 
-    // Detect NPRACH preamble collision if another active NPRACH uses the same preamble index
+    // Detect NPRACH preamble collision if another active NPRACH uses the same SCS and subcarrier
     if (nbParams->channelType == NbIotChannelType::NPRACH)
     {
         for (auto& existing : m_activeRx)
         {
             if (existing.params && existing.params->channelType == NbIotChannelType::NPRACH &&
-                existing.params->preambleId == nbParams->preambleId)
+                existing.params->scs == nbParams->scs &&
+                existing.params->startTone == nbParams->startTone)
             {
                 existing.collided = true;
                 rx.collided = true;
@@ -1228,20 +1237,23 @@ NbIotUePhy::SendNprachPreamble(uint32_t preambleId,
     NS_LOG_FUNCTION(this << preambleId << ceLevel << format << repetitions);
     const uint16_t rep = std::max<uint16_t>(1, repetitions);
     const double durMs = NbIotSpec::GetNprachRepetitionDurationMs(format) * static_cast<double>(rep);
+    const NbIotSubcarrierSpacing nprachScs = NbIotSpec::GetNprachScs(format);
+    const uint8_t numNprachSubcarriers = NbIotSpec::GetNumSubcarriers(nprachScs);
 
     auto params = Create<NbIotSpectrumSignalParameters>();
     params->rnti = m_raRnti;
     params->channelType = NbIotChannelType::NPRACH;
-    params->scs = NbIotSubcarrierSpacing::SCS_3_75_KHZ;
+    params->scs = nprachScs;
     params->nprachFormat = format;
-    params->startTone = static_cast<uint8_t>(preambleId % NB_IOT_NUM_SUBCARRIERS_3_75KHZ);
+    params->startTone = static_cast<uint8_t>(preambleId % numNprachSubcarriers);
     params->numTones = 1;
     params->repetitions = rep;
     params->preambleId = preambleId;
     params->nprachOccasionId = occasionId;
     params->ceLevel = ceLevel;
 
-    return TransmitUlBurst(params, MilliSeconds(durMs));
+    return TransmitUlBurst(params,
+                           MicroSeconds(static_cast<uint64_t>(std::llround(durMs * 1000.0))));
 }
 
 bool
@@ -1266,7 +1278,8 @@ NbIotUePhy::SendNpuschF1(const NbIotDci& dci, Ptr<Packet> packet)
     params->dci = dci;
     params->packet = packet ? packet->Copy() : nullptr;
 
-    return TransmitUlBurst(params, MilliSeconds(durMs));
+    return TransmitUlBurst(params,
+                           MicroSeconds(static_cast<uint64_t>(std::llround(durMs * 1000.0))));
 }
 
 bool
@@ -1290,7 +1303,8 @@ NbIotUePhy::SendNpuschF2(uint8_t harqProcessId,
     params->harqProcessId = harqProcessId;
     params->harqAck = ack;
 
-    return TransmitUlBurst(params, MilliSeconds(durMs));
+    return TransmitUlBurst(params,
+                           MicroSeconds(static_cast<uint64_t>(std::llround(durMs * 1000.0))));
 }
 
 void
@@ -1328,7 +1342,7 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
     MapSignalBandsToRxGrid(nbParams->scs,
                            nbParams->startTone,
                            nbParams->numTones,
-                           NbIotSubcarrierSpacing::SCS_15_KHZ,
+                           m_rxScs,
                            rx.rxStartBand,
                            rx.rxNumBands);
 
