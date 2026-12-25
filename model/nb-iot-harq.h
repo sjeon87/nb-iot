@@ -202,7 +202,9 @@ class NbIotHarqManager : public Object
     /**
      * @brief Retrieve accumulated receiver-side soft SINR (linear) for Chase combining.
      *
-     * If NDI changed relative to the last failed attempt on this process, prior SINR is cleared.
+     * If NDI changed relative to the last observed attempt on this process, prior SINR and
+     * decoded state are cleared. If the current (processId, ndi) TB was already decoded,
+     * returns 0.0 without clearing decoded state.
      *
      * @param processId HARQ process ID.
      * @param ndi NDI of the incoming transmission.
@@ -213,11 +215,15 @@ class NbIotHarqManager : public Object
     /**
      * @brief Update receiver-side soft combining state after decoding attempt.
      *
+     * Per 3GPP TS 36.321 Sec. 5.3.2.2 and Sec. 5.4.2.2, once a (processId, ndi) TB has been
+     * decoded successfully, subsequent untoggled-NDI failures do not repopulate the soft buffer
+     * or clear the decoded state until NDI toggles or Reset() is called.
+     *
      * @param processId HARQ process ID.
      * @param ndi NDI of the transmission.
      * @param combinedSinrLinear Resulting combined linear SINR.
-     * @param success True if decoding succeeded (clears buffer), false to retain for Chase
-     * combining.
+     * @param success True if decoding succeeded (clears soft buffer and marks decoded), false to
+     * retain for Chase combining when not yet decoded.
      */
     void UpdateRxCombiningState(uint8_t processId,
                                 bool ndi,
@@ -225,7 +231,35 @@ class NbIotHarqManager : public Object
                                 bool success);
 
     /**
-     * @brief Reset all HARQ processes and soft-combining buffers (e.g., on RRC release/handover).
+     * @brief Check whether a transport block with the given (processId, ndi) has already been
+     * decoded and delivered at the MAC layer (3GPP TS 36.321 Sec. 5.3.2.2 / 5.4.2.2).
+     *
+     * @param processId HARQ process ID.
+     * @param ndi NDI of the incoming transmission.
+     * @return True if an untoggled-NDI transmission matches an already-decoded TB at MAC.
+     */
+    bool IsRxTbAlreadyDecoded(uint8_t processId, bool ndi) const;
+
+    /**
+     * @brief Record a MAC-layer reception outcome for a HARQ process and report whether it is
+     * an untoggled-NDI retransmission of an already-decoded TB.
+     *
+     * Maintained separately from PHY soft-combining state so asynchronous PHY-to-MAC delivery
+     * delays (such as Rel-17 NTN Transparent feeder-link latency) do not suppress initial MAC
+     * PDU delivery while still suppressing subsequent untoggled-NDI duplicates and
+     * NACK-after-success.
+     *
+     * @param processId HARQ process ID.
+     * @param ndi NDI of the received transmission.
+     * @param success True if the MAC PDU decoded validly on this attempt.
+     * @return True if this (processId, ndi) TB was already decoded prior to this attempt, false
+     * otherwise.
+     */
+    bool RecordRxMacOutcome(uint8_t processId, bool ndi, bool success);
+
+    /**
+     * @brief Reset all HARQ processes, soft-combining buffers, and RX delivery state (e.g., on
+     * RRC release/handover).
      */
     void Reset();
 
@@ -241,9 +275,21 @@ class NbIotHarqManager : public Object
      */
     struct RxSoftBuffer
     {
-        bool valid{false};          ///< True if holding failed attempt SINR
-        bool ndi{false};            ///< NDI of stored failed attempt
-        double sinrLinear{0.0};     ///< Accumulated linear SINR
+        bool valid{false};      ///< True if holding failed attempt SINR
+        bool hasNdi{false};     ///< True once any RX attempt has been observed on this process
+        bool ndi{false};        ///< NDI of the current/last observed TB at PHY
+        bool decoded{false};    ///< True if the current (processId, ndi) TB decoded at PHY
+        double sinrLinear{0.0}; ///< Accumulated linear SINR for an undecoded TB
+    };
+
+    /**
+     * @brief Receiver-side MAC-layer TB delivery state per HARQ process.
+     */
+    struct RxDeliveryState
+    {
+        bool hasNdi{false};  ///< True once any MAC-layer RX attempt has been observed
+        bool ndi{false};     ///< NDI of the current/last observed TB at MAC
+        bool decoded{false}; ///< True if the current (processId, ndi) TB was delivered at MAC
     };
 
     /**
@@ -252,13 +298,14 @@ class NbIotHarqManager : public Object
      */
     void OnAckTimeout(uint8_t processId);
 
-    uint8_t m_numProcesses;                ///< Number of HARQ processes
-    uint8_t m_maxRetx;                     ///< Maximum retransmissions per TB
-    bool m_defaultFeedbackDisabled;        ///< Default feedback disabled flag
-    uint8_t m_nextAllocCursor;             ///< Round-robin cursor for allocating free processes
-    std::vector<NbIotHarqProcess> m_procs; ///< Transmitter HARQ process table
-    std::vector<RxSoftBuffer> m_rxBuffers; ///< Receiver Chase-combining SINR table
-    NbIotHarqStats m_stats;                ///< Cumulative HARQ statistics
+    uint8_t m_numProcesses;                          ///< Number of HARQ processes
+    uint8_t m_maxRetx;                               ///< Maximum retransmissions per TB
+    bool m_defaultFeedbackDisabled;                  ///< Default feedback disabled flag
+    uint8_t m_nextAllocCursor;                       ///< Round-robin cursor for allocating processes
+    std::vector<NbIotHarqProcess> m_procs;           ///< Transmitter HARQ process table
+    std::vector<RxSoftBuffer> m_rxBuffers;           ///< Receiver Chase-combining SINR table
+    std::vector<RxDeliveryState> m_rxDeliveryStates; ///< Receiver MAC-layer decoded NDI table
+    NbIotHarqStats m_stats;                          ///< Cumulative HARQ statistics
 };
 
 } // namespace ns3

@@ -902,6 +902,18 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (!success || !packet)
     {
+        const bool alreadyDecoded =
+            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false) : false;
+        if (alreadyDecoded)
+        {
+            if (matchesActiveUlHarq())
+            {
+                reconcileUlGrant();
+                ctx.ulHarq->HandleAck(harqId);
+                TriggerScheduler();
+            }
+            return;
+        }
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
@@ -913,9 +925,16 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
     {
+        const bool alreadyDecoded =
+            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false) : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
+            if (alreadyDecoded)
+            {
+                ctx.ulHarq->HandleAck(harqId);
+                TriggerScheduler();
+            }
         }
         return;
     }
@@ -947,6 +966,14 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
             ctx.inFlightUlGrantedBytes = 0;
             ctx.ulGrantBytesByHarq.clear();
             m_ulReassembly.ClearForRnti(rnti);
+            if (ctx.dlHarq)
+            {
+                ctx.dlHarq->Reset();
+            }
+            if (ctx.ulHarq)
+            {
+                ctx.ulHarq->Reset();
+            }
             if (ctx.activeDlSdu.sdu)
             {
                 ctx.dlSduQueue.push_front(ctx.activeDlSdu.sdu);
@@ -998,10 +1025,20 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
     if (hdr.GetPduType() == NbIotMacPduType::BSR)
     {
         // Standalone Short BSR MAC CE answering a scheduled DCI_N0 UL grant
+        const bool alreadyDecoded =
+            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true) : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
             ctx.ulHarq->HandleAck(harqId);
+            if (alreadyDecoded)
+            {
+                TriggerScheduler();
+            }
+        }
+        if (alreadyDecoded)
+        {
+            return;
         }
         ctx.reportedBsrBytes = hdr.GetBsrBytes();
         TriggerScheduler();
@@ -1010,10 +1047,20 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT)
     {
+        const bool alreadyDecoded =
+            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true) : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
             ctx.ulHarq->HandleAck(harqId);
+            if (alreadyDecoded)
+            {
+                TriggerScheduler();
+            }
+        }
+        if (alreadyDecoded)
+        {
+            return;
         }
         if (hdr.HasBsr())
         {
@@ -1709,6 +1756,7 @@ NbIotUeMac::NbIotUeMac()
       m_rng(CreateObject<UniformRandomVariable>())
 {
     NS_LOG_FUNCTION(this);
+    m_dlHarq->SetNumProcesses(8);
 }
 
 NbIotUeMac::~NbIotUeMac()
@@ -2839,6 +2887,10 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
             m_connected = true;
             m_rnti = hdr.GetAssignedRnti();
             m_pendingRarDcis.clear();
+            if (!wasConnected && m_dlHarq)
+            {
+                m_dlHarq->Reset();
+            }
             if (m_phy)
             {
                 m_phy->SetRnti(m_rnti);
@@ -2896,8 +2948,14 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
     const NbIotDci pendingDlDci = dataIt->second.dci;
     m_pendingDlDataDcis.erase(dataIt);
 
-    const bool decodedData =
-        success && hasHdr && (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT);
+    const bool decodedData = success && hasHdr &&
+                             (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT) &&
+                             (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti);
+    const bool alreadyDecoded =
+        m_dlHarq ? m_dlHarq->RecordRxMacOutcome(harqId, ndi, decodedData) : false;
+    // Per 3GPP TS 36.321 Sec. 5.3.2.2, an untoggled-NDI retransmission of an already-decoded TB
+    // still generates ACK (never NACK-after-success) and suppresses duplicate MAC PDU delivery.
+    const bool harqAck = decodedData || alreadyDecoded;
 
     if (!pendingDlDci.harqFeedbackDisabled && m_phy)
     {
@@ -2912,13 +2970,13 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
                             &NbIotUeMac::SendHarqAck,
                             this,
                             harqId,
-                            decodedData,
+                            harqAck,
                             ceCfg.npuschRepetitions,
                             ceCfg.ulScs,
                             ackTone);
     }
 
-    if (decodedData && (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti))
+    if (decodedData && !alreadyDecoded)
     {
         if (m_rrc)
         {
