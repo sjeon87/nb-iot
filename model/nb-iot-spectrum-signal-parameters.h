@@ -66,7 +66,7 @@ struct NbIotSpectrumSignalParameters : public SpectrumSignalParameters
     double residualTimingErrorUs{0.0};                              ///< Residual TA error (us)
     double extraBeamGainDb{0.0};                                    ///< Additional beam gain (dB)
     NbIotDci dci{};                                                 ///< DCI payload (NPDCCH)
-    NbIotSib31Ntn sib31{};                                          ///< NTN SIB31 payload (NPBCH)
+    NbIotSib31Ntn sib31{};                                          ///< NTN SIB31-NB payload (broadcast NPDSCH)
     Ptr<Packet> packet{nullptr};                                    ///< MAC PDU payload (data/ctrl)
 };
 

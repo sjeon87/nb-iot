@@ -48,6 +48,9 @@ constexpr double NB_IOT_SUBFRAME_MS = 1.0;
 /// HD-FDD Type B TX/RX switching guard time in ms.
 constexpr double NB_IOT_HD_FDD_SWITCH_MS = 1.0;
 
+/// SI-RNTI for System Information broadcast on NPDSCH per 3GPP TS 36.321 Table 7.1-1.
+constexpr uint16_t NB_IOT_SI_RNTI = 0xFFFF;
+
 /**
  * @ingroup nb-iot
  * @brief NB-IoT deployment mode per 3GPP TS 36.104 / TS 36.211.
@@ -88,9 +91,9 @@ enum class NbIotCoverageLevel : uint8_t
 enum class NbIotChannelType : uint8_t
 {
     NPSS_NSSS = 0, ///< Narrowband synchronization signals
-    NPBCH = 1,     ///< Narrowband physical broadcast channel (MIB-NB / SIB)
+    NPBCH = 1,     ///< Narrowband physical broadcast channel (MIB-NB)
     NPDCCH = 2,    ///< Narrowband physical downlink control channel
-    NPDSCH = 3,    ///< Narrowband physical downlink shared channel
+    NPDSCH = 3,    ///< Narrowband physical downlink shared channel (DL-SCH / SI)
     NPRACH = 4,    ///< Narrowband physical random access channel
     NPUSCH_F1 = 5, ///< NPUSCH Format 1 (uplink data)
     NPUSCH_F2 = 6  ///< NPUSCH Format 2 (downlink HARQ-ACK feedback)
