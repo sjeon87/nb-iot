@@ -1421,18 +1421,38 @@ NbIotUePhy::EndRx(uint64_t rxId)
     const double noiseW =
         NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
     const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
-    const double rxPowerDbm = NbIotSpec::WattsToDbm(signalW);
 
     // Handle NPBCH / SIB31-NB beacon
     if (p->channelType == NbIotChannelType::NPBCH)
     {
-        // RSRP per narrowband reference resource element (~total 180 kHz power - 10*log10(12))
-        // Here we report total carrier RX power (180 kHz) as effective NB-IoT RSRP metric
-        // aligned with CE threshold tables (-110 / -122 dBm).
+        double combinedSinrLin = 0.0;
+        const double bler =
+            m_errorModel->ComputeErrorProbability(p->channelType,
+                                                  singleRepSinrLin,
+                                                  p->mcs,
+                                                  p->repetitions,
+                                                  p->scs,
+                                                  residualCfoHz,
+                                                  0.0,
+                                                  NbIotNprachFormat::NPRACH_FORMAT_0,
+                                                  0.0,
+                                                  &combinedSinrLin);
+        if (!m_errorModel->IsDecodingSuccessful(bler))
+        {
+            return;
+        }
+
+        // 3GPP TS 36.214 Sec. 5.1.28: NRSRP is the linear average power per NRS resource element
+        // (15 kHz subcarrier), i.e., total 180 kHz received power divided by 12 subcarriers
+        // (-10*log10(12) = -10.79 dB).
+        const double numRe = static_cast<double>(std::max<uint8_t>(1, rx.rxNumBands));
+        const double nrsrpDbm = NbIotSpec::WattsToDbm(signalW / numRe);
+        const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
+
         if (p->cellId == m_cellId || m_cellId == 0)
         {
-            m_lastRsrpDbm = rxPowerDbm;
-            m_lastSinrDb = NbIotSpec::LinearToDb(singleRepSinrLin);
+            m_lastRsrpDbm = nrsrpDbm;
+            m_lastSinrDb = combinedSinrDb;
             if (p->sib31.valid)
             {
                 m_cachedSib31 = p->sib31;
@@ -1440,7 +1460,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
         }
         if (!m_beaconRxCb.IsNull())
         {
-            m_beaconRxCb(p->cellId, rxPowerDbm, p->sib31, m_ntnVisible);
+            m_beaconRxCb(p->cellId, nrsrpDbm, p->sib31, m_ntnVisible);
         }
         return;
     }
