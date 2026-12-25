@@ -40,13 +40,18 @@ class NbIotSarBuffer
     /**
      * @brief Split an SDU packet into MAC PDU segments with NbIotMacHeader attached.
      *
+     * Because the compact 2-byte RLC-SAR header encodes the zero-based segment index in 11 bits
+     * (0..2047), an SDU requiring more than NbIotMacHeader::GetMaxSegmentsPerSdu() (2048) segments
+     * at the given payload budget cannot be represented without index wraparound and returns an
+     * empty vector.
+     *
      * @param sdu Upper-layer IP packet.
      * @param sduId Unique SDU sequence ID.
      * @param rnti Source/target C-RNTI.
      * @param imsi UE IMSI.
      * @param ceLevel Coverage enhancement level.
      * @param maxPayloadBytes Maximum payload bytes per TB segment.
-     * @return Vector of MAC PDU packets ready for transmission.
+     * @return Vector of MAC PDU packets ready for transmission, or empty if unsegmentable.
      */
     static std::vector<Ptr<Packet>> SegmentSdu(Ptr<Packet> sdu,
                                                uint32_t sduId,
@@ -66,6 +71,13 @@ class NbIotSarBuffer
     Ptr<Packet> AddSegment(const NbIotMacHeader& hdr, Ptr<Packet> payload);
 
     /**
+     * @brief Clear incomplete reassembly entries and SN window state for a specific C-RNTI.
+     *
+     * @param rnti UE C-RNTI whose pending reassembly state should be purged.
+     */
+    void ClearForRnti(uint16_t rnti);
+
+    /**
      * @brief Clear all incomplete reassembly entries.
      */
     void Clear();
@@ -73,14 +85,26 @@ class NbIotSarBuffer
   private:
     struct PendingSdu
     {
-        uint16_t totalSegments{0};            ///< Expected number of segments
-        uint16_t receivedCount{0};            ///< Count of unique segments received so far
-        std::vector<Ptr<Packet>> segments;    ///< Segment storage indexed by segmentIndex
-        Time lastUpdate{Seconds(0)};          ///< Timestamp for stale cleanup
+        uint16_t totalSegments{0};          ///< Expected number of segments (0 until last arrives)
+        uint16_t receivedCount{0};          ///< Count of unique segments received so far
+        std::vector<Ptr<Packet>> segments;  ///< Segment storage indexed by segmentIndex
+        std::vector<uint64_t> segRxSeq;     ///< Monotonic arrival sequence per segment slot
+        Time lastUpdate{Seconds(0)};        ///< Timestamp for stale cleanup
+    };
+
+    struct RntiRxWindow
+    {
+        bool initialized{false};     ///< True once first segment for this RNTI is observed
+        uint8_t highestSn{0};        ///< Highest in-window 4-bit SDU SN (0..15)
+        Time lastUpdate{Seconds(0)}; ///< Timestamp of most recent segment for this RNTI
     };
 
     /// Keyed by (rnti, sduId).
     std::map<std::pair<uint16_t, uint32_t>, PendingSdu> m_pending;
+    /// Per-RNTI 4-bit SDU sequence reordering window state (3GPP TS 36.322 half-window = 8).
+    std::map<uint16_t, RntiRxWindow> m_rxWindows;
+    /// Monotonic counter incremented on every AddSegment() invocation.
+    uint64_t m_rxSeqCounter{0};
 };
 
 /**
@@ -254,6 +278,14 @@ class NbIotEnbMac : public Object
     void HandleNpuschF2Rx(uint16_t rnti, uint8_t harqId, bool ack, bool success);
 
   private:
+    struct ActiveSduTx
+    {
+        Ptr<Packet> sdu{nullptr}; ///< Active DL SDU currently being segmented on demand
+        uint32_t sduId{0};        ///< Assigned DL SDU sequence ID
+        uint32_t offset{0};       ///< Next unsent byte offset within sdu
+        uint16_t nextSegIdx{0};   ///< Next zero-based segment index (0..2047)
+    };
+
     struct UeContext
     {
         uint16_t rnti{0};
@@ -262,7 +294,8 @@ class NbIotEnbMac : public Object
         bool connected{false};
         Ptr<NbIotHarqManager> dlHarq{nullptr};
         Ptr<NbIotHarqManager> ulHarq{nullptr};
-        std::deque<Ptr<Packet>> dlSegmentQueue;
+        std::deque<Ptr<Packet>> dlSduQueue; ///< Raw DL SDUs awaiting on-demand segmentation
+        ActiveSduTx activeDlSdu;            ///< Active DL SDU segmentation cursor
         uint32_t reportedBsrBytes{0};
         uint32_t inFlightUlGrantedBytes{0};
         std::map<uint8_t, uint32_t> ulGrantBytesByHarq; ///< Granted bytes per active UL HARQ
@@ -552,8 +585,16 @@ class NbIotUeMac : public Object
                      uint16_t repetitions,
                      NbIotSubcarrierSpacing scs,
                      uint8_t tone);
+    struct ActiveSduTx
+    {
+        Ptr<Packet> sdu{nullptr}; ///< Active UL SDU currently being segmented on demand
+        uint32_t sduId{0};        ///< Assigned UL SDU sequence ID
+        uint32_t offset{0};       ///< Next unsent byte offset within sdu
+        uint16_t nextSegIdx{0};   ///< Next zero-based segment index (0..2047)
+    };
+
     void SendBsrRequest();
-    void SegmentQueuedUlSdus();
+    bool HasPendingUlData() const;
     uint32_t GetPendingUlPayloadBytes() const;
     Time EstimateOneWayDelay() const;
     uint32_t GetActiveKOffsetMs() const;
@@ -576,14 +617,15 @@ class NbIotUeMac : public Object
     uint32_t m_raSuccessCount;                    ///< Lifetime RA completions
     uint32_t m_nprachOccasionSeq;                 ///< NPRACH occasion sequence number
     uint32_t m_nextUlSduId;                       ///< Monotonic UL SDU sequence ID
+    uint32_t m_enbEstimatedBsrBytes;              ///< Shadow estimate of eNB-known UL buffer bytes
     bool m_bsrPending;                            ///< True while waiting for UL grant after BSR
     Time m_backoffIndicatorMax;                   ///< Max random RA retry backoff
 
     NbIotDci m_lastDlDci;                         ///< Most recently received DL DCI N1
     bool m_hasPendingDlDci;                       ///< True when expecting NPDSCH after DCI N1
     std::map<uint8_t, std::pair<bool, Ptr<Packet>>> m_ulHarqBuffers; ///< harqId -> (ndi, pkt)
-    std::deque<Ptr<Packet>> m_ulSduQueue;         ///< Raw IP SDUs waiting for segmentation
-    std::deque<Ptr<Packet>> m_ulSegmentQueue;     ///< Segmented UL MAC PDUs ready for NPUSCH
+    std::deque<Ptr<Packet>> m_ulSduQueue;         ///< Raw IP SDUs waiting for on-demand TX
+    ActiveSduTx m_activeUlSdu;                    ///< Active UL SDU segmentation cursor
     NbIotSarBuffer m_dlReassembly;                ///< DL SDU reassembly buffer
 
     EventId m_nprachTxEvent;                      ///< Scheduled NPRACH TX event

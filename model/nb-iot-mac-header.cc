@@ -25,9 +25,16 @@ constexpr uint8_t kLcidCcch = 0;            ///< UL CCCH (Msg3 RRCConnectionRequ
 constexpr uint8_t kLcidDtch = 3;            ///< DTCH user-plane data
 constexpr uint8_t kLcidUeContentionRes = 28;///< UE Contention Resolution Identity MAC CE (Msg4)
 constexpr uint8_t kLcidShortBsr = 29;       ///< Short BSR MAC CE
-constexpr uint8_t kLcidPaging = 30;         ///< Paging identity notification
 constexpr uint8_t kSubheaderExtBit = 0x20;  ///< E bit in R/R/E/LCID subheader
 constexpr uint8_t kRarTypeBit = 0x40;       ///< T=1 bit in E/T/RAPID RAR subheader
+
+/// Simulator-internal paging indicator LCID. In 3GPP TS 36.321 Table 6.2.1-1, LCID 30 is DRX
+/// Command and paging is carried on PCH rather than DL-SCH; this simulator multiplexes paging
+/// notifications on NPDSCH using codepoint 30 as an internal indicator.
+constexpr uint8_t kLcidPaging = 30;
+
+/// Maximum segments per SDU representable in the 11-bit SAR segmentIndex field (0..2047).
+constexpr uint16_t kMaxSegmentsPerSdu = 2048u;
 
 /// 3GPP TS 36.321 Table 6.1.3.1-1: 6-bit Buffer Size levels for Short BSR (bytes).
 constexpr std::array<uint32_t, 64> kShortBsrTable = {
@@ -65,6 +72,12 @@ NbIotMacHeader::GetMinSerializedSize()
     return 2u;
 }
 
+uint16_t
+NbIotMacHeader::GetMaxSegmentsPerSdu()
+{
+    return kMaxSegmentsPerSdu;
+}
+
 uint8_t
 NbIotMacHeader::EncodeShortBsrIndex(uint32_t bytes)
 {
@@ -99,7 +112,8 @@ NbIotMacHeader::NbIotMacHeader()
       m_bsrBytes(0),
       m_taCommandUs(0),
       m_imsi(0),
-      m_isLastSegment(true)
+      m_isLastSegment(true),
+      m_hasBsr(false)
 {
 }
 
@@ -119,14 +133,14 @@ NbIotMacHeader::GetSerializedSize() const
     switch (static_cast<NbIotMacPduType>(m_pduType))
     {
     case NbIotMacPduType::DATA_SEGMENT:
-        return GetDataHeaderSize(m_bsrBytes > 0);
+        return GetDataHeaderSize(m_hasBsr);
     case NbIotMacPduType::RAR:
         // 1B E/T/RAPID subheader + 6B MAC RAR (2B Temp C-RNTI + 4B CE/TA)
         return 7u;
     case NbIotMacPduType::MSG3_RRC_REQ:
         // Without BSR: 1B CCCH subheader + 1B CE + 8B IMSI = 10B (80 bits)
         // With BSR: 1B BSR subheader + 1B CCCH subheader + 1B CE/BSR CE + 8B IMSI = 11B (88 bits)
-        return (m_bsrBytes > 0) ? 11u : 10u;
+        return m_hasBsr ? 11u : 10u;
     case NbIotMacPduType::MSG4_CONTENTION_RES:
         // 1B UE Contention Resolution Identity subheader + 2B C-RNTI + 8B IMSI = 11B (88 bits)
         return 11u;
@@ -147,12 +161,11 @@ NbIotMacHeader::Serialize(Buffer::Iterator start) const
     switch (static_cast<NbIotMacPduType>(m_pduType))
     {
     case NbIotMacPduType::DATA_SEGMENT: {
-        const bool isLast =
-            m_isLastSegment || (m_totalSegments > 0 && m_segmentIndex + 1 >= m_totalSegments);
+        const bool isLast = m_isLastSegment;
         const uint16_t sarField =
             static_cast<uint16_t>(((m_sduId & 0x0Fu) << 12) | ((isLast ? 1u : 0u) << 11) |
                                   (m_segmentIndex & 0x07FFu));
-        if (m_bsrBytes > 0)
+        if (m_hasBsr)
         {
             start.WriteU8(kSubheaderExtBit | kLcidShortBsr);
             start.WriteU8(kLcidDtch);
@@ -175,7 +188,7 @@ NbIotMacHeader::Serialize(Buffer::Iterator start) const
         break;
     }
     case NbIotMacPduType::MSG3_RRC_REQ: {
-        if (m_bsrBytes > 0)
+        if (m_hasBsr)
         {
             start.WriteU8(kSubheaderExtBit | kLcidShortBsr);
             start.WriteU8(kLcidCcch);
@@ -233,6 +246,7 @@ NbIotMacHeader::Deserialize(Buffer::Iterator start)
     m_taCommandUs = 0;
     m_imsi = 0;
     m_isLastSegment = true;
+    m_hasBsr = false;
 
     if (start.GetRemainingSize() < 1)
     {
@@ -287,6 +301,7 @@ NbIotMacHeader::Deserialize(Buffer::Iterator start)
             m_pduType = static_cast<uint8_t>(NbIotMacPduType::BSR);
             const uint8_t bsrCe = start.ReadU8();
             m_bsrBytes = DecodeShortBsrIndex(bsrCe & 0x3Fu);
+            m_hasBsr = true;
             return 2u;
         }
         if (lcid == kLcidCcch)
@@ -336,6 +351,7 @@ NbIotMacHeader::Deserialize(Buffer::Iterator start)
         const uint8_t lcid2 = b1 & 0x1Fu;
         const uint8_t bsrCe = start.ReadU8();
         m_bsrBytes = DecodeShortBsrIndex(bsrCe & 0x3Fu);
+        m_hasBsr = true;
 
         if (lcid2 == kLcidDtch)
         {
@@ -375,7 +391,15 @@ NbIotMacHeader::Print(std::ostream& os) const
     os << "NbIotMacHeader(type=" << static_cast<int>(m_pduType) << ", rnti=" << m_rnti
        << ", imsi=" << m_imsi << ", sdu=" << m_sduId << ", seg=" << m_segmentIndex << "/"
        << m_totalSegments << ", last=" << m_isLastSegment << ", payload=" << m_payloadBytes
-       << "B, bsr=" << m_bsrBytes << "B)";
+       << "B, bsr=";
+    if (HasBsr())
+    {
+        os << m_bsrBytes << "B)";
+    }
+    else
+    {
+        os << "none)";
+    }
 }
 
 void
@@ -446,10 +470,7 @@ void
 NbIotMacHeader::SetTotalSegments(uint16_t totalSegs)
 {
     m_totalSegments = totalSegs;
-    if (m_totalSegments > 0)
-    {
-        m_isLastSegment = (m_segmentIndex + 1 >= m_totalSegments);
-    }
+    m_isLastSegment = (m_totalSegments > 0) && (m_segmentIndex + 1 >= m_totalSegments);
 }
 
 uint16_t
@@ -462,6 +483,14 @@ void
 NbIotMacHeader::SetIsLastSegment(bool isLast)
 {
     m_isLastSegment = isLast;
+    if (!isLast && m_totalSegments > 0 && m_segmentIndex + 1 >= m_totalSegments)
+    {
+        m_totalSegments = 0;
+    }
+    else if (isLast)
+    {
+        m_totalSegments = static_cast<uint16_t>(m_segmentIndex + 1);
+    }
 }
 
 bool
@@ -474,12 +503,29 @@ void
 NbIotMacHeader::SetBsrBytes(uint32_t bytes)
 {
     m_bsrBytes = bytes;
+    m_hasBsr = (bytes > 0);
 }
 
 uint32_t
 NbIotMacHeader::GetBsrBytes() const
 {
     return m_bsrBytes;
+}
+
+void
+NbIotMacHeader::SetHasBsr(bool hasBsr)
+{
+    m_hasBsr = hasBsr;
+    if (!hasBsr)
+    {
+        m_bsrBytes = 0;
+    }
+}
+
+bool
+NbIotMacHeader::HasBsr() const
+{
+    return m_hasBsr || (static_cast<NbIotMacPduType>(m_pduType) == NbIotMacPduType::BSR);
 }
 
 void
