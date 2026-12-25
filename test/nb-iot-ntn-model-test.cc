@@ -1015,7 +1015,7 @@ class NbIotNtnDlAfcTestCase : public TestCase
             dlMetricsAfterBeacon = uePhy->GetLastNtnMetrics();
         });
         Simulator::Schedule(MilliSeconds(50), &NbIotEnbPhy::SendNpdcch, enbPhy, dlDci, 1);
-        Simulator::Schedule(MilliSeconds(80),
+        Simulator::Schedule(MilliSeconds(55),
                             &NbIotEnbPhy::SendNpdsch,
                             enbPhy,
                             dlDci,
@@ -1237,7 +1237,7 @@ class NbIotNtnDlAfcTestCase : public TestCase
             dlDci.tbsBits = NbIotSpec::GetDlTbsBits(dlDci.mcs, dlDci.resourceIndex);
 
             Simulator::Schedule(MilliSeconds(50), &NbIotEnbPhy::SendNpdcch, enbPhy, dlDci, 1);
-            Simulator::Schedule(MilliSeconds(90),
+            Simulator::Schedule(MilliSeconds(55),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enbPhy,
                                 dlDci,
@@ -1354,7 +1354,7 @@ class NbIotNtnDlAfcTestCase : public TestCase
                 sibValidAt240s = uePhy->IsSib31Valid();
                 enbPhy->SendNpdcch(dlDci, 1);
             });
-            Simulator::Schedule(Seconds(240.05),
+            Simulator::Schedule(Seconds(240.005),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enbPhy,
                                 dlDci,
@@ -2070,8 +2070,13 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
             Time cachedEpochAfterServing = Seconds(0);
             uint32_t npdschCountAfterSib = 0;
 
-            // 2a (t=10 ms): Seed unicast DL HARQ 0 soft buffer at -3.0 dB.
-            Simulator::Schedule(MilliSeconds(10),
+            // 2a (t=2..14 ms): Seed unicast DL HARQ 0 soft buffer at -3.0 dB via NPDCCH + NPDSCH.
+            Simulator::Schedule(MilliSeconds(2),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enb1Phy,
+                                dataDci,
+                                static_cast<uint16_t>(8));
+            Simulator::Schedule(MilliSeconds(14),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enb1Phy,
                                 dataDci,
@@ -2103,8 +2108,13 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                 npdschCountAfterSib = npdschObs.totalCount;
             });
 
-            // 2e (t=135 ms): Unicast DL HARQ 0 retx must retain full +3.01 dB Chase combining.
-            Simulator::Schedule(MilliSeconds(135),
+            // 2e (t=130..142 ms): Unicast DL HARQ 0 retx must retain full +3.01 dB Chase combining.
+            Simulator::Schedule(MilliSeconds(130),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enb1Phy,
+                                dataDci,
+                                static_cast<uint16_t>(8));
+            Simulator::Schedule(MilliSeconds(142),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enb1Phy,
                                 dataDci,
@@ -2290,7 +2300,13 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
             NbIotDci npdschDci2 = npdschDci;
             npdschDci2.harqProcessId = 1;
 
-            // Straddle periodic beacon #1 (t=501 ms) with 20 ms NPDSCH [495, 515] ms.
+            // Straddle periodic beacon #1 (t=501 ms) with 20 ms NPDSCH [495, 515] ms
+            // preceded by its scheduling NPDCCH [489, 491] ms (k0 = 4 ms).
+            Simulator::Schedule(MilliSeconds(489),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enbPhy,
+                                npdschDci,
+                                static_cast<uint16_t>(2));
             Simulator::Schedule(MilliSeconds(495),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enbPhy,
@@ -2298,7 +2314,13 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                                 Create<Packet>(32));
             // Straddle periodic beacon #2 (t=1001..1015 ms) with 40 ms NPDCCH [995, 1035] ms.
             Simulator::Schedule(MilliSeconds(995), &NbIotEnbPhy::SendNpdcch, enbPhy, npdschDci, 40);
-            // Straddle explicit SendBroadcastBeacon() at t=1205 ms with 20 ms NPDSCH [1200, 1220].
+            // Straddle explicit SendBroadcastBeacon() at t=1205 ms with 20 ms NPDSCH [1200, 1220]
+            // preceded by its scheduling NPDCCH [1194, 1196] ms (k0 = 4 ms).
+            Simulator::Schedule(MilliSeconds(1194),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enbPhy,
+                                npdschDci2,
+                                static_cast<uint16_t>(2));
             Simulator::Schedule(MilliSeconds(1200),
                                 &NbIotEnbPhy::SendNpdsch,
                                 enbPhy,
@@ -2371,8 +2393,9 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                                   true,
                                   "UE must retain valid SIB31-NB from NPDSCH");
             NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
-                                  1u,
-                                  "NPDCCH straddling periodic beacon must decode cleanly");
+                                  3u,
+                                  "All 3 unicast NPDCCH bursts (including straddling 40-rep "
+                                  "NPDCCH) must decode cleanly");
             NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
                                   2u,
                                   "Both unicast NPDSCH bursts must reach NpdschRxCallback");
@@ -2396,18 +2419,24 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                     "Unicast NPDSCH must achieve full +22.71 dB thermal SINR (not <= 0 dB "
                     "single-rep self-interference)");
             }
-            NS_TEST_ASSERT_MSG_EQ(unicastNpdcchRx.size(),
-                                  1u,
-                                  "Unicast NPDCCH burst must appear in RxTrace");
-            NS_TEST_EXPECT_MSG_EQ(unicastNpdcchRx[0].success,
-                                  true,
-                                  "Unicast NPDCCH must succeed without self-interference");
-            NS_TEST_EXPECT_MSG_EQ_TOL(
-                unicastNpdcchRx[0].combinedSinrDb,
-                expectedNpdcchSinrDb,
-                0.15,
-                "Unicast NPDCCH must achieve full +34.42 dB thermal SINR (not -20 dB drop from "
-                "serving-cell self-interference)");
+            NS_TEST_EXPECT_MSG_EQ(unicastNpdcchRx.size(),
+                                  3u,
+                                  "All 3 unicast NPDCCH bursts must appear in RxTrace");
+            for (const auto& rec : unicastNpdcchRx)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.success,
+                                      true,
+                                      "Unicast NPDCCH must succeed without self-interference");
+            }
+            if (unicastNpdcchRx.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    unicastNpdcchRx[1].combinedSinrDb,
+                    expectedNpdcchSinrDb,
+                    0.15,
+                    "Straddling 40-rep unicast NPDCCH must achieve full +34.42 dB thermal SINR "
+                    "(not -20 dB drop from serving-cell self-interference)");
+            }
         }
 
         // Phase B: Direct ComputeInterferenceWatts() check:
@@ -2554,6 +2583,10 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                 params->repetitions = reps;
                 params->dci.format = NbIotDciFormat::DCI_N1;
                 params->dci.rnti = rnti;
+                params->dci.mcs = mcs;
+                params->dci.resourceIndex = 7;
+                params->dci.repetitions = 1;
+                params->dci.schedulingDelayMs = 4;
                 params->duration = dur;
                 params->txPhy = srcEnb;
                 params->txAntenna = DynamicCast<AntennaModel>(srcEnb->GetAntenna());
@@ -2565,6 +2598,18 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                     NB_IOT_NUM_SUBCARRIERS_15KHZ);
                 return params;
             };
+
+            // Pre-B1a scheduling NPDCCH (t=4..6 ms, k0 = 4 ms before B1a NPDSCH at t=10 ms).
+            Simulator::Schedule(MilliSeconds(4), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     ue1Rnti,
+                                     NbIotChannelType::NPDCCH,
+                                     13,
+                                     2,
+                                     MilliSeconds(2));
+                dlChannel->StartTx(p);
+            });
 
             // B1a (t=10..20 ms): Serving cell 1 NPDSCH overlapped by serving cell 1 NPBCH [14..15].
             Simulator::Schedule(MilliSeconds(10), [&]() {
@@ -2614,6 +2659,18 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                 p->sib31.orbitType = NbIotNtnOrbitType::LEO;
                 p->sib31.epochTime = Simulator::Now();
                 p->sib31.ulSyncValidityDuration = Seconds(10.0);
+                dlChannel->StartTx(p);
+            });
+
+            // Pre-B2 scheduling NPDCCH (t=74..76 ms, k0 = 4 ms before B2 NPDSCH at t=80 ms).
+            Simulator::Schedule(MilliSeconds(74), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     ue1Rnti,
+                                     NbIotChannelType::NPDCCH,
+                                     13,
+                                     2,
+                                     MilliSeconds(2));
                 dlChannel->StartTx(p);
             });
 
@@ -2676,23 +2733,54 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                 }
             }
 
-            NS_TEST_ASSERT_MSG_EQ(ue1Targeted.size(),
-                                  3u,
-                                  "UE1 must trace B1a NPDSCH, B1b NPDCCH, and B2 inter-cell "
-                                  "NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted.size(),
+                                  5u,
+                                  "UE1 must trace pre-B1a NPDCCH, B1a NPDSCH, B1b NPDCCH, "
+                                  "pre-B2 NPDCCH, and B2 inter-cell NPDSCH");
+            if (ue1Targeted.size() == 5u)
+            {
+                // B1a: Same-cell DL NPDSCH + NPBCH -> exact +20.0 dB SNR, decode success.
+                NS_TEST_EXPECT_MSG_EQ(ue1Targeted[1].channelType,
+                                      NbIotChannelType::NPDSCH,
+                                      "Record 1 must be B1a NPDSCH");
+                NS_TEST_EXPECT_MSG_EQ(ue1Targeted[1].success,
+                                      true,
+                                      "Same-cell NPBCH overlap must not fail serving NPDSCH");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    ue1Targeted[1].combinedSinrDb,
+                    targetSnrDb,
+                    0.1,
+                    "ComputeInterferenceWatts() must exclude serving-cell DL self-interference");
 
-            // B1a: Same-cell DL NPDSCH + NPBCH -> exact +20.0 dB SNR, decode success.
-            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[0].channelType,
-                                  NbIotChannelType::NPDSCH,
-                                  "Record 0 must be B1a NPDSCH");
-            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[0].success,
-                                  true,
-                                  "Same-cell NPBCH overlap must not fail serving NPDSCH");
-            NS_TEST_EXPECT_MSG_EQ_TOL(
-                ue1Targeted[0].combinedSinrDb,
-                targetSnrDb,
-                0.1,
-                "ComputeInterferenceWatts() must exclude serving-cell DL self-interference");
+                // B1b: Same-cell DL NPDCCH + broadcast SIB31-NB NPDSCH -> exact +20.0 dB SNR.
+                NS_TEST_EXPECT_MSG_EQ(ue1Targeted[2].channelType,
+                                      NbIotChannelType::NPDCCH,
+                                      "Record 2 must be B1b NPDCCH");
+                NS_TEST_EXPECT_MSG_EQ(
+                    ue1Targeted[2].success,
+                    true,
+                    "Same-cell broadcast NPDSCH overlap must not fail serving NPDCCH");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    ue1Targeted[2].combinedSinrDb,
+                    targetSnrDb,
+                    0.1,
+                    "Serving-cell DL NPDCCH must experience zero self-interference");
+
+                // B2: Inter-cell DL NPDSCH (cell 2 vs cell 1) -> full interference (~-0.04 dB).
+                NS_TEST_EXPECT_MSG_EQ(ue1Targeted[4].channelType,
+                                      NbIotChannelType::NPDSCH,
+                                      "Record 4 must be B2 inter-cell interfered NPDSCH");
+                NS_TEST_EXPECT_MSG_EQ(ue1Targeted[4].success,
+                                      false,
+                                      "Equal-power neighbor cell 2 DL interference must fail MCS "
+                                      "13 NPDSCH");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    ue1Targeted[4].combinedSinrDb,
+                    expectedEqualInterfSinrDb,
+                    0.1,
+                    "Inter-cell DL co-channel interference must still be summed in "
+                    "ComputeInterferenceWatts()");
+            }
             NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
                                   2u,
                                   "Initial and overlapping same-cell NPBCH bursts must decode "
@@ -2701,38 +2789,10 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                                   1u,
                                   "B1a same-cell NPDSCH must decode while B2 inter-cell "
                                   "interfered NPDSCH fails");
-
-            // B1b: Same-cell DL NPDCCH + broadcast SIB31-NB NPDSCH -> exact +20.0 dB SNR.
-            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[1].channelType,
-                                  NbIotChannelType::NPDCCH,
-                                  "Record 1 must be B1b NPDCCH");
-            NS_TEST_EXPECT_MSG_EQ(
-                ue1Targeted[1].success,
-                true,
-                "Same-cell broadcast NPDSCH overlap must not fail serving NPDCCH");
-            NS_TEST_EXPECT_MSG_EQ_TOL(
-                ue1Targeted[1].combinedSinrDb,
-                targetSnrDb,
-                0.1,
-                "Serving-cell DL NPDCCH must experience zero self-interference");
             NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
-                                  1u,
-                                  "B1b NPDCCH must deliver DCI callback");
-
-            // B2: Inter-cell DL NPDSCH (cell 2 vs cell 1) -> full interference (~-0.04 dB, fail).
-            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[2].channelType,
-                                  NbIotChannelType::NPDSCH,
-                                  "Record 2 must be B2 inter-cell interfered NPDSCH");
-            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[2].success,
-                                  false,
-                                  "Equal-power neighbor cell 2 DL interference must fail MCS 13 "
-                                  "NPDSCH");
-            NS_TEST_EXPECT_MSG_EQ_TOL(
-                ue1Targeted[2].combinedSinrDb,
-                expectedEqualInterfSinrDb,
-                0.1,
-                "Inter-cell DL co-channel interference must still be summed in "
-                "ComputeInterferenceWatts()");
+                                  3u,
+                                  "Pre-B1a, B1b, and pre-B2 NPDCCH bursts must deliver DCI "
+                                  "callbacks");
 
             // B3: Intra-cell UL overlap from two different UEs in cell 1 -> full interference.
             NS_TEST_ASSERT_MSG_EQ(ul1Sent, true, "UE1 UL NPUSCH_F1 must start TX");

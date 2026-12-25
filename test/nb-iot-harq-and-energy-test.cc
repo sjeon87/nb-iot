@@ -1088,22 +1088,37 @@ class NbIotControlIsolationHarqSoftBufferTestCase : public TestCase
         ctrlPkt->AddHeader(ctrlHdr);
 
         Simulator::Schedule(MilliSeconds(10),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enbPhy,
+                            dataDci,
+                            static_cast<uint16_t>(16));
+        Simulator::Schedule(MilliSeconds(30),
                             &NbIotEnbPhy::SendNpdsch,
                             enbPhy,
                             dataDci,
                             dataPkt->Copy());
-        Simulator::Schedule(MilliSeconds(25),
+        Simulator::Schedule(MilliSeconds(40),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enbPhy,
+                            ctrlDci,
+                            static_cast<uint16_t>(16));
+        Simulator::Schedule(MilliSeconds(60),
                             &NbIotEnbPhy::SendNpdsch,
                             enbPhy,
                             ctrlDci,
                             ctrlPkt->Copy());
-        Simulator::Schedule(MilliSeconds(60),
+        Simulator::Schedule(MilliSeconds(85),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enbPhy,
+                            dataDci,
+                            static_cast<uint16_t>(16));
+        Simulator::Schedule(MilliSeconds(105),
                             &NbIotEnbPhy::SendNpdsch,
                             enbPhy,
                             dataDci,
                             dataPkt->Copy());
 
-        Simulator::Stop(MilliSeconds(100));
+        Simulator::Stop(MilliSeconds(130));
         Simulator::Run();
 
         const double priorAfterRetx = dlHarq->GetRxPriorSinrLinear(0, dataNdi);
@@ -1111,31 +1126,56 @@ class NbIotControlIsolationHarqSoftBufferTestCase : public TestCase
             NbIotSpec::LinearToDb(singleRepSinrLin * std::pow(ctrlDci.repetitions, 0.90));
         const double expectedRetxSinrDb = NbIotSpec::LinearToDb(2.0 * singleRepSinrLin);
 
-        NS_TEST_ASSERT_MSG_EQ(rxObs.outcomes.size(),
+        std::vector<PhyRxOutcome> npdcchOutcomes;
+        std::vector<PhyRxOutcome> npdschOutcomes;
+        for (const auto& outcome : rxObs.outcomes)
+        {
+            if (outcome.channelType == NbIotChannelType::NPDCCH)
+            {
+                npdcchOutcomes.push_back(outcome);
+            }
+            else if (outcome.channelType == NbIotChannelType::NPDSCH)
+            {
+                npdschOutcomes.push_back(outcome);
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(npdcchOutcomes.size(),
+                              3u,
+                              "UE PHY must observe all 3 scheduling NPDCCH bursts");
+        for (const auto& dciOutcome : npdcchOutcomes)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dciOutcome.success,
+                                  true,
+                                  "Scheduling NPDCCH (R=16 at -3 dB) must decode cleanly");
+        }
+        NS_TEST_EXPECT_MSG_EQ(npdschOutcomes.size(),
                               3u,
                               "UE PHY must observe DL attempt 1, DL control burst, and attempt 2");
+        if (npdschOutcomes.size() == 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(npdschOutcomes[0].success,
+                                  false,
+                                  "DL data attempt 1 must fail to seed HARQ 0 soft buffer");
+            NS_TEST_EXPECT_MSG_EQ_TOL(npdschOutcomes[0].combinedSinrDb,
+                                      targetSinrDb,
+                                      0.05,
+                                      "DL data attempt 1 SINR must match calibrated -3.0 dB");
 
-        NS_TEST_EXPECT_MSG_EQ(rxObs.outcomes[0].success,
-                              false,
-                              "DL data attempt 1 must fail to seed HARQ 0 soft buffer");
-        NS_TEST_EXPECT_MSG_EQ_TOL(rxObs.outcomes[0].combinedSinrDb,
-                                  targetSinrDb,
-                                  0.05,
-                                  "DL data attempt 1 SINR must match calibrated -3.0 dB");
+            NS_TEST_EXPECT_MSG_EQ(npdschOutcomes[1].success,
+                                  true,
+                                  "DL control burst must decode successfully");
+            NS_TEST_EXPECT_MSG_EQ_TOL(npdschOutcomes[1].combinedSinrDb,
+                                      expectedCtrlSinrDb,
+                                      0.05,
+                                      "DL RAR/Msg4/Paging must not Chase-combine with data HARQ 0");
 
-        NS_TEST_EXPECT_MSG_EQ(rxObs.outcomes[1].success,
-                              true,
-                              "DL control burst must decode successfully");
-        NS_TEST_EXPECT_MSG_EQ_TOL(rxObs.outcomes[1].combinedSinrDb,
-                                  expectedCtrlSinrDb,
-                                  0.05,
-                                  "DL RAR/Msg4/Paging must not Chase-combine with data HARQ 0");
-
-        NS_TEST_EXPECT_MSG_EQ_TOL(rxObs.outcomes[2].combinedSinrDb,
-                                  expectedRetxSinrDb,
-                                  0.05,
-                                  "DL data HARQ 0 retx must retain full +3.01 dB Chase combining "
-                                  "gain after intervening DL control burst");
+            NS_TEST_EXPECT_MSG_EQ_TOL(npdschOutcomes[2].combinedSinrDb,
+                                      expectedRetxSinrDb,
+                                      0.05,
+                                      "DL data HARQ 0 retx must retain full +3.01 dB Chase "
+                                      "combining gain after intervening DL control burst");
+        }
         NS_TEST_EXPECT_MSG_EQ_TOL(priorAfterRetx,
                                   2.0 * singleRepSinrLin,
                                   1e-3,
