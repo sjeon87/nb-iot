@@ -460,6 +460,93 @@ struct DlSduRxObserver
     }
 };
 
+/**
+ * @brief Recorded NbIotPhy PhyState trace transition.
+ */
+struct PhyStateTransitionRecord
+{
+    Time time{Seconds(0)};                     ///< Simulation timestamp of state transition
+    NbIotPhyState oldState{NbIotPhyState::IDLE}; ///< Previous PHY state
+    NbIotPhyState newState{NbIotPhyState::IDLE}; ///< New PHY state
+};
+
+/**
+ * @brief Passive observer for NbIotPhy PhyState trace notifications.
+ */
+struct PhyStateObserver
+{
+    std::vector<PhyStateTransitionRecord> transitions; ///< Chronological PHY state transitions
+
+    /**
+     * @brief Record a PHY state transition from PhyState trace.
+     *
+     * @param oldState Previous PHY state.
+     * @param newState New PHY state.
+     */
+    void OnStateChange(NbIotPhyState oldState, NbIotPhyState newState)
+    {
+        transitions.push_back({Simulator::Now(), oldState, newState});
+    }
+
+    /**
+     * @brief Count state transitions strictly inside the open interval (start, end).
+     *
+     * @param start Exclusive interval start timestamp.
+     * @param end Exclusive interval end timestamp.
+     * @return Number of transitions strictly between start and end.
+     */
+    uint32_t CountTransitionsStrictlyBetween(Time start, Time end) const
+    {
+        uint32_t count = 0;
+        for (const auto& tr : transitions)
+        {
+            if (tr.time > start && tr.time < end)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+};
+
+/**
+ * @brief Passive spy for NbIotUePhy DL HARQ Chase-combining callbacks.
+ */
+struct DlHarqSpy
+{
+    uint32_t queryCount{0};  ///< Count of GetDlHarqPriorSinrCallback invocations
+    uint32_t updateCount{0}; ///< Count of UpdateDlHarqSinrCallback invocations
+
+    /**
+     * @brief Return zero prior DL HARQ SINR while recording the query.
+     *
+     * @param harqId HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @return Always 0.0 linear prior SINR.
+     */
+    double OnGetPriorSinr(uint8_t /* harqId */, bool /* ndi */)
+    {
+        queryCount++;
+        return 0.0;
+    }
+
+    /**
+     * @brief Record a DL HARQ soft-buffer update callback.
+     *
+     * @param harqId HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @param combinedSinrLin Combined linear SINR.
+     * @param success Decoding outcome.
+     */
+    void OnUpdateSinr(uint8_t /* harqId */,
+                      bool /* ndi */,
+                      double /* combinedSinrLin */,
+                      bool /* success */)
+    {
+        updateCount++;
+    }
+};
+
 } // namespace
 
 /**
@@ -4562,6 +4649,1538 @@ class NbIotInterCellUlTimeWeightedInterfAndBeamRolloffTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify NbIotUePhy preserves co-channel DL interferers across HD-FDD TX, SWITCHING,
+ * eDRX sleep, and PSM sleep while still aborting/blocking UE DL demodulation per 3GPP
+ * TS 36.211 Sec. 10.2, TS 36.213 Sec. 16.4, TR 36.824 Sec. 6, and TR 36.763 Sec. 6.1.
+ */
+class NbIotUeDlInterfererPreservationTestCase : public TestCase
+{
+  public:
+    NbIotUeDlInterfererPreservationTestCase()
+        : TestCase("NB-IoT UE PHY co-channel DL interferer preservation across HD-FDD TX, "
+                   "SWITCHING, and sleep")
+    {
+    }
+
+  private:
+    /**
+     * @brief Construct a 15 kHz 12-tone UL NPUSCH Format 1 DCI of known duration (N_RU * 1 ms).
+     *
+     * @param rnti Source UE C-RNTI.
+     * @param iRu Resource unit index I_RU (3 -> 4 ms, 6 -> 8 ms).
+     * @return Populated NbIotDci structure.
+     */
+    static NbIotDci MakeUlF1Dci(uint16_t rnti, uint8_t iRu)
+    {
+        NbIotDci dci;
+        dci.format = NbIotDciFormat::DCI_N0;
+        dci.rnti = rnti;
+        dci.mcs = 6;
+        dci.resourceIndex = iRu;
+        dci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+        dci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        dci.startSubcarrier = 0;
+        dci.repetitions = 1;
+        dci.harqProcessId = 0;
+        dci.ndi = true;
+        dci.tbsBits = NbIotSpec::GetUlTbsBits(dci.mcs, iRu);
+        return dci;
+    }
+
+    /**
+     * @brief Construct a DL DCI_N1 assignment.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param mcs DL MCS index (0..13).
+     * @param iSf Subframe index I_SF (0..7).
+     * @param repetitions Repetition count R.
+     * @param harqId DL HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @param schedulingDelayMs k0 scheduling delay in ms.
+     * @return Populated NbIotDci structure.
+     */
+    static NbIotDci MakeDlDci(uint16_t rnti,
+                              uint8_t mcs,
+                              uint8_t iSf,
+                              uint16_t repetitions,
+                              uint8_t harqId,
+                              bool ndi,
+                              uint32_t schedulingDelayMs = 4)
+    {
+        NbIotDci dci;
+        dci.format = NbIotDciFormat::DCI_N1;
+        dci.rnti = rnti;
+        dci.mcs = mcs;
+        dci.resourceIndex = iSf;
+        dci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+        dci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        dci.repetitions = repetitions;
+        dci.schedulingDelayMs = schedulingDelayMs;
+        dci.harqProcessId = harqId;
+        dci.ndi = ndi;
+        dci.harqFeedbackDisabled = true;
+        dci.tbsBits = NbIotSpec::GetDlTbsBits(mcs, iSf);
+        return dci;
+    }
+
+    /**
+     * @brief Build DL spectrum signal parameters for direct channel injection with exact timing.
+     *
+     * @param srcEnb Transmitting eNB PHY.
+     * @param cellId Transmitting cell ID.
+     * @param rnti Target or broadcast RNTI.
+     * @param ch Downlink physical channel type.
+     * @param dlFreqHz DL carrier center frequency in Hz.
+     * @param txPowerDbm eNB transmit power in dBm.
+     * @param burstReps Repetition count carried by this burst.
+     * @param dci Paired DL DCI payload (for NPDCCH/NPDSCH).
+     * @param duration Burst air-time duration.
+     * @param packet Optional MAC PDU packet for NPDSCH.
+     * @return Populated NbIotSpectrumSignalParameters object.
+     */
+    static Ptr<NbIotSpectrumSignalParameters> MakeDlBurst(Ptr<NbIotEnbPhy> srcEnb,
+                                                          uint16_t cellId,
+                                                          uint16_t rnti,
+                                                          NbIotChannelType ch,
+                                                          double dlFreqHz,
+                                                          double txPowerDbm,
+                                                          uint16_t burstReps,
+                                                          const NbIotDci& dci,
+                                                          Time duration,
+                                                          Ptr<Packet> packet = nullptr)
+    {
+        auto params = Create<NbIotSpectrumSignalParameters>();
+        params->cellId = cellId;
+        params->rnti = rnti;
+        params->channelType = ch;
+        params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        params->startTone = 0;
+        params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+        params->mcs = dci.mcs;
+        params->resourceIndex = dci.resourceIndex;
+        params->repetitions = burstReps;
+        params->harqProcessId = dci.harqProcessId;
+        params->ndi = dci.ndi;
+        params->tbsBits = dci.tbsBits;
+        params->dci = dci;
+        params->packet = packet ? packet->Copy() : nullptr;
+        params->duration = duration;
+        params->txPhy = srcEnb;
+        params->txAntenna = DynamicCast<AntennaModel>(srcEnb->GetAntenna());
+        params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+            dlFreqHz,
+            NbIotSubcarrierSpacing::SCS_15_KHZ,
+            txPowerDbm,
+            0,
+            NB_IOT_NUM_SUBCARRIERS_15KHZ);
+        return params;
+    }
+
+    /**
+     * @brief Verify co-channel DL interferers starting before TX, during TX, and during
+     * HD-FDD SWITCHING remain preserved for subsequent DL receptions (with exact full and 50%
+     * time-weighted overlap and clean expiration), while HD-FDD TX/SWITCHING still aborts and
+     * blocks UE demodulation and does not strand the PHY in RX state.
+     */
+    void VerifyInterfererPreservedAcrossHdFddTxAndSwitching()
+    {
+        DlBeaconObserver beaconObs;
+        DlDciObserver dciObs;
+        DlNpdschObserver npdschObs;
+        PhyRxTraceObserver ueRxObs;
+        PhyStateObserver stateObs;
+        DlHarqSpy harqSpy;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxPowerDbm = 43.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double targetSnrDb = 20.0;
+        constexpr uint16_t ue1Rnti = 1001;
+
+        const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+        const double fullInterfSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (1.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double halfInterfSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (0.5 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double npdcchR4FullInterfDb =
+            fullInterfSinrDb + 10.0 * std::log10(std::pow(4.0, 0.90));
+        const double npdcchR2CleanDb = targetSnrDb + 10.0 * std::log10(std::pow(2.0, 0.90));
+
+        auto enb1Node = CreateObject<Node>();
+        auto enb2Node = CreateObject<Node>();
+        auto ue1Node = CreateObject<Node>();
+
+        auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto enb2Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+        enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        enb2Mob->SetPosition(Vector(600.0, 0.0, 0.0));
+        ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+        enb1Node->AggregateObject(enb1Mob);
+        enb2Node->AggregateObject(enb2Mob);
+        ue1Node->AggregateObject(ue1Mob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetLoss(enb1Mob, ue1Mob, dlLossDb, true);
+        dlLoss->SetLoss(enb2Mob, ue1Mob, dlLossDb, true);
+        dlChannel->SetPropagationDelayModel(dlDelay);
+        dlChannel->AddPropagationLossModel(dlLoss);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetDefaultLoss(100.0);
+        ulChannel->SetPropagationDelayModel(ulDelay);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enb1Phy = CreateObject<NbIotEnbPhy>();
+        enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb1Phy->SetAttribute("NpbchRepetitions", UintegerValue(1));
+        enb1Phy->SetCellId(1);
+        enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+        enb1Phy->SetMobility(enb1Mob);
+        enb1Phy->SetTxChannel(dlChannel);
+        enb1Phy->SetChannel(ulChannel);
+
+        auto enb2Phy = CreateObject<NbIotEnbPhy>();
+        enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb2Phy->SetCellId(2);
+        enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb2Phy->SetTxPowerDbm(enbTxPowerDbm);
+        enb2Phy->SetMobility(enb2Mob);
+        enb2Phy->SetTxChannel(dlChannel);
+
+        auto ue1Phy = CreateObject<NbIotUePhy>();
+        ue1Phy->SetCellId(1);
+        ue1Phy->SetImsi(1);
+        ue1Phy->SetRnti(ue1Rnti);
+        ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue1Phy->SetNoiseFigureDb(ueNfDb);
+        ue1Phy->SetMobility(ue1Mob);
+        ue1Phy->SetChannel(dlChannel);
+        ue1Phy->SetTxChannel(ulChannel);
+        ue1Phy->GetErrorModel()->AssignStreams(710);
+        ue1Phy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+        ue1Phy->SetDciRxCallback(MakeCallback(&DlDciObserver::OnDciRx, &dciObs));
+        ue1Phy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+        ue1Phy->SetGetDlHarqPriorSinrCallback(MakeCallback(&DlHarqSpy::OnGetPriorSinr, &harqSpy));
+        ue1Phy->SetUpdateDlHarqSinrCallback(MakeCallback(&DlHarqSpy::OnUpdateSinr, &harqSpy));
+        ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                           MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+        ue1Phy->TraceConnectWithoutContext("PhyState",
+                                           MakeCallback(&PhyStateObserver::OnStateChange,
+                                                        &stateObs));
+
+        cleanup.Track(enb1Phy);
+        cleanup.Track(enb2Phy);
+        cleanup.Track(ue1Phy);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        ue1Phy->StartOperation();
+
+        const NbIotDci interfDci = MakeDlDci(2001, 0, 7, 1, 0, true);
+        const NbIotDci ul4msDci = MakeUlF1Dci(ue1Rnti, 3); // 4 ms TX
+        const NbIotDci ul8msDci = MakeUlF1Dci(ue1Rnti, 6); // 8 ms TX
+
+        // Window 1A (t=0..80 ms): Neighbor cell 2 interferer [10, 60] starts BEFORE HD-FDD TX
+        // [14, 18] + SWITCHING [18, 19]. Serving authorized NPDSCH [10, 30] is aborted by TX,
+        // while neighbor [10, 60] must survive to interfere 100% with [36, 40] and [44, 54],
+        // UE must return to IDLE at t=56 ms, and [10, 60] must expire cleanly before [64, 66].
+        const NbIotDci dci1aAborted = MakeDlDci(ue1Rnti, 13, 7, 2, 0, true);
+        const NbIotDci dci1aPostTx = MakeDlDci(ue1Rnti, 13, 7, 1, 1, true);
+        const NbIotDci dciClean = MakeDlDci(ue1Rnti, 6, 3, 1, 0, false);
+
+        bool tx1aStarted = false;
+        NbIotPhyState stateAt16ms = NbIotPhyState::IDLE;
+        NbIotPhyState stateAt18_5ms = NbIotPhyState::IDLE;
+        NbIotPhyState stateAt20ms = NbIotPhyState::TX;
+        NbIotPhyState stateAt56ms = NbIotPhyState::RX;
+
+        Simulator::Schedule(MilliSeconds(4), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dci1aAborted,
+                                           MilliSeconds(2)));
+        });
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dci1aAborted,
+                                           MilliSeconds(20),
+                                           Create<Packet>(32)));
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           5,
+                                           interfDci,
+                                           MilliSeconds(50)));
+        });
+        Simulator::Schedule(MilliSeconds(14), [&]() {
+            tx1aStarted = ue1Phy->SendNpuschF1(ul4msDci, Create<Packet>(16));
+        });
+        Simulator::Schedule(MilliSeconds(16), [&]() { stateAt16ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MicroSeconds(18500), [&]() { stateAt18_5ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(20), [&]() { stateAt20ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(36), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci1aPostTx,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(44), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci1aPostTx,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+        Simulator::Schedule(MilliSeconds(56), [&]() { stateAt56ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(64), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dciClean,
+                                           MilliSeconds(2)));
+        });
+
+        // Window 1B (t=100..160 ms): Neighbor cell 2 interferer [104, 132] starts DURING
+        // HD-FDD TX [100, 108]. Serving NPDCCH [104, 118] arriving during TX must NOT decode
+        // even though it finishes after IDLE (109 ms), while neighbor [104, 132] must produce
+        // 100% overlap on [119, 123] and exact 50% time-weighted overlap on [127, 137].
+        const NbIotDci dci1bPostTx = MakeDlDci(ue1Rnti, 13, 7, 1, 0, false);
+        bool tx1bStarted = false;
+        NbIotPhyState stateAt105ms = NbIotPhyState::IDLE;
+
+        Simulator::Schedule(MilliSeconds(100), [&]() {
+            tx1bStarted = ue1Phy->SendNpuschF1(ul8msDci, Create<Packet>(16));
+        });
+        Simulator::Schedule(MilliSeconds(104), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           3,
+                                           interfDci,
+                                           MilliSeconds(28)));
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           14,
+                                           dciClean,
+                                           MilliSeconds(14)));
+        });
+        Simulator::Schedule(MilliSeconds(105), [&]() { stateAt105ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(119), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci1bPostTx,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(127), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci1bPostTx,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+
+        // Window 1C (t=200..260 ms): Neighbor cell 2 interferer [204.3, 234.3] starts DURING
+        // HD-FDD SWITCHING [204, 205]. Serving NPDCCH [204.3, 209.3] and neighbor NPBCH
+        // [204.4, 205.4] straddling SWITCHING -> IDLE must NOT decode, while neighbor
+        // [204.3, 234.3] must interfere 100% with [210, 214] and [218, 228] and expire cleanly
+        // before [240, 242].
+        const NbIotDci dci1cPostSw = MakeDlDci(ue1Rnti, 13, 7, 1, 1, false);
+        bool tx1cStarted = false;
+        NbIotPhyState stateAt204_2ms = NbIotPhyState::IDLE;
+        NbIotPhyState stateAt204_7ms = NbIotPhyState::IDLE;
+        size_t beaconsAt250ms = 999;
+
+        Simulator::Schedule(MilliSeconds(200), [&]() {
+            tx1cStarted = ue1Phy->SendNpuschF1(ul4msDci, Create<Packet>(16));
+        });
+        Simulator::Schedule(MicroSeconds(204200), [&]() { stateAt204_2ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MicroSeconds(204300), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           3,
+                                           interfDci,
+                                           MilliSeconds(30)));
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           5,
+                                           dciClean,
+                                           MilliSeconds(5)));
+        });
+        Simulator::Schedule(MicroSeconds(204400), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           0,
+                                           NbIotChannelType::NPBCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           64,
+                                           interfDci,
+                                           MilliSeconds(1)));
+        });
+        Simulator::Schedule(MicroSeconds(204700), [&]() { stateAt204_7ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(210), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci1cPostSw,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(218), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci1cPostSw,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+        Simulator::Schedule(MilliSeconds(240), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dciClean,
+                                           MilliSeconds(2)));
+        });
+        Simulator::Schedule(MilliSeconds(250), [&]() { beaconsAt250ms = beaconObs.events.size(); });
+
+        // Window 1D (t=300..340 ms): Strong (+20 dB) neighbor interferer [301, 316] arrives
+        // during NPUSCH_F2 TX [300, 302] + SWITCHING [302, 303] and must block serving NPBCH
+        // (R=1) at [308, 309], while serving NPBCH at [320, 321] decodes cleanly after expiry.
+        bool tx1dStarted = false;
+        size_t beaconsAt312ms = 999;
+        Simulator::Schedule(MilliSeconds(300), [&]() {
+            dlLoss->SetLoss(enb2Mob, ue1Mob, dlLossDb - 20.0, true);
+            tx1dStarted =
+                ue1Phy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_15_KHZ, 0);
+        });
+        Simulator::Schedule(MilliSeconds(301), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           interfDci,
+                                           MilliSeconds(15)));
+        });
+        Simulator::Schedule(MilliSeconds(308), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           0,
+                                           NbIotChannelType::NPBCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dciClean,
+                                           MilliSeconds(1)));
+        });
+        Simulator::Schedule(MilliSeconds(312), [&]() { beaconsAt312ms = beaconObs.events.size(); });
+        Simulator::Schedule(MilliSeconds(320), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           0,
+                                           NbIotChannelType::NPBCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dciClean,
+                                           MilliSeconds(1)));
+        });
+
+        Simulator::Stop(MilliSeconds(340));
+        Simulator::Run();
+
+        // HD-FDD state progression checks
+        NS_TEST_ASSERT_MSG_EQ(tx1aStarted, true, "Window 1A UL NPUSCH_F1 must start TX");
+        NS_TEST_ASSERT_MSG_EQ(tx1bStarted, true, "Window 1B UL NPUSCH_F1 must start TX");
+        NS_TEST_ASSERT_MSG_EQ(tx1cStarted, true, "Window 1C UL NPUSCH_F1 must start TX");
+        NS_TEST_ASSERT_MSG_EQ(tx1dStarted, true, "Window 1D UL NPUSCH_F2 must start TX");
+        NS_TEST_EXPECT_MSG_EQ(stateAt16ms, NbIotPhyState::TX, "UE must be in TX at t=16 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt18_5ms,
+                              NbIotPhyState::SWITCHING,
+                              "UE must be in SWITCHING at t=18.5 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt20ms, NbIotPhyState::IDLE, "UE must be IDLE at t=20 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt56ms,
+                              NbIotPhyState::IDLE,
+                              "UE must return to IDLE after serving NPDSCH ends even while "
+                              "neighbor interferer remains active on air");
+        NS_TEST_EXPECT_MSG_EQ(stateAt105ms,
+                              NbIotPhyState::TX,
+                              "DL bursts arriving during TX must not alter TX state");
+        NS_TEST_EXPECT_MSG_EQ(stateAt204_2ms,
+                              NbIotPhyState::SWITCHING,
+                              "UE must be in SWITCHING before Window 1C interferer arrives");
+        NS_TEST_EXPECT_MSG_EQ(stateAt204_7ms,
+                              NbIotPhyState::SWITCHING,
+                              "DL bursts arriving during SWITCHING must not alter SWITCHING state");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateObs.CountTransitionsStrictlyBetween(MilliSeconds(100), MilliSeconds(108)),
+            0u,
+            "No PhyState transitions may occur inside HD-FDD TX window (100, 108) ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateObs.CountTransitionsStrictlyBetween(MilliSeconds(204), MilliSeconds(205)),
+            0u,
+            "No PhyState transitions may occur inside HD-FDD SWITCHING guard (204, 205) ms");
+
+        // Exactly 9 serving RxTrace records across Windows 1A..1C (zero from aborted/masked bursts)
+        NS_TEST_ASSERT_MSG_EQ(ueRxObs.records.size(),
+                              9u,
+                              "Exactly 9 serving DL bursts must be evaluated (aborted pre-TX "
+                              "NPDSCH and in-TX/in-SWITCHING serving bursts must be suppressed)");
+
+        // Window 1A checks
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[0].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 0 must be pre-TX clean NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueRxObs.records[0].combinedSinrDb,
+                                  npdcchR2CleanDb,
+                                  0.15,
+                                  "Pre-TX clean NPDCCH must achieve +22.71 dB thermal SNR");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[1].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 1 must be Window 1A post-TX NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[1].success,
+                              true,
+                              "Window 1A R=4 NPDCCH must decode to authorize paired NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[1].combinedSinrDb,
+            npdcchR4FullInterfDb,
+            0.15,
+            "Pre-TX neighbor interferer must survive TransmitUlBurst() and degrade post-TX "
+            "NPDCCH to +5.38 dB");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[2].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 2 must be Window 1A post-TX NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[2].success,
+                              false,
+                              "Preserved pre-TX equal-power neighbor interferer must fail MCS 13 "
+                              "NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[2].combinedSinrDb,
+            fullInterfSinrDb,
+            0.15,
+            "Window 1A post-TX NPDSCH must measure -0.04 dB SINR under preserved pre-TX "
+            "interferer");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[3].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 3 must be Window 1A post-expiry clean NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[3].combinedSinrDb,
+            npdcchR2CleanDb,
+            0.15,
+            "Preserved pre-TX interferer must expire cleanly at t=60 ms with zero stale leak");
+
+        // Window 1B checks (interferer arriving DURING TX, 50% time-weighted overlap)
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[4].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 4 must be Window 1B post-TX NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[4].success,
+                              true,
+                              "Window 1B R=4 NPDCCH must decode to authorize paired NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[4].combinedSinrDb,
+            npdcchR4FullInterfDb,
+            0.15,
+            "Neighbor interferer arriving during TX must be tracked and degrade post-TX NPDCCH "
+            "to +5.38 dB");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[5].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 5 must be Window 1B post-TX NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[5].success,
+                              false,
+                              "50% overlap from in-TX neighbor interferer must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[5].combinedSinrDb,
+            halfInterfSinrDb,
+            0.15,
+            "In-TX neighbor interferer ending mid-burst must yield exact 50% time-weighted SINR "
+            "(+2.92 dB)");
+
+        // Window 1C checks (interferer arriving DURING SWITCHING, 100% overlap + clean expiry)
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[6].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 6 must be Window 1C post-SWITCHING NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[6].success,
+                              true,
+                              "Window 1C R=4 NPDCCH must decode to authorize paired NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[6].combinedSinrDb,
+            npdcchR4FullInterfDb,
+            0.15,
+            "Neighbor interferer arriving during SWITCHING must be tracked and degrade NPDCCH "
+            "to +5.38 dB");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[7].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 7 must be Window 1C post-SWITCHING NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(
+            ueRxObs.records[7].success,
+            false,
+            "Preserved in-SWITCHING equal-power neighbor interferer must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[7].combinedSinrDb,
+            fullInterfSinrDb,
+            0.15,
+            "Window 1C post-SWITCHING NPDSCH must measure -0.04 dB SINR");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[8].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 8 must be Window 1C post-expiry clean NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[8].combinedSinrDb,
+            npdcchR2CleanDb,
+            0.15,
+            "Preserved in-SWITCHING interferer must expire cleanly with zero stale leak");
+
+        // Aborted/masked callback & HARQ isolation checks + Window 1D NPBCH check
+        NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
+                              6u,
+                              "Only the 6 awake serving NPDCCH bursts may deliver DCI callbacks");
+        NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
+                              3u,
+                              "Aborted pre-TX NPDSCH must not invoke NpdschRxCallback");
+        NS_TEST_EXPECT_MSG_EQ(npdschObs.successCount,
+                              0u,
+                              "All 3 interfered post-TX/post-SWITCHING MCS 13 NPDSCH bursts must "
+                              "fail");
+        NS_TEST_EXPECT_MSG_EQ(harqSpy.updateCount,
+                              3u,
+                              "Aborted pre-TX NPDSCH must not mutate DL HARQ soft buffer");
+        NS_TEST_EXPECT_MSG_EQ(beaconsAt250ms,
+                              0u,
+                              "Neighbor NPBCH straddling SWITCHING -> IDLE must not fire "
+                              "BeaconRxCallback");
+        NS_TEST_EXPECT_MSG_EQ(beaconsAt312ms,
+                              0u,
+                              "Serving NPBCH (R=1) must fail under preserved +20 dB in-TX "
+                              "neighbor interferer");
+        NS_TEST_ASSERT_MSG_EQ(beaconObs.events.size(),
+                              1u,
+                              "Clean post-expiry serving NPBCH at t=320 ms must decode once");
+        NS_TEST_EXPECT_MSG_EQ(beaconObs.events[0].cellId,
+                              1u,
+                              "Decoded clean NPBCH must belong to serving cell 1");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ue1Phy->GetLastSinrDb(),
+                                  targetSnrDb,
+                                  0.15,
+                                  "Clean post-expiry NPBCH must recover full +20.0 dB SNR");
+    }
+
+    /**
+     * @brief Verify co-channel DL interferers starting before or during EDRX_SLEEP and PSM_SLEEP
+     * survive sleep entry, sleep duration, wakeup (WakeUp() and SetPowerSavingState(IDLE)), and
+     * chained sleep-to-UL-TX wakeup without causing spurious state transitions or decoding
+     * aborted/sleep-masked bursts.
+     */
+    void VerifyInterfererPreservedAcrossEdrxAndPsmSleep()
+    {
+        DlBeaconObserver beaconObs;
+        DlDciObserver dciObs;
+        DlNpdschObserver npdschObs;
+        PhyRxTraceObserver ueRxObs;
+        PhyStateObserver stateObs;
+        DlHarqSpy harqSpy;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxPowerDbm = 43.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double targetSnrDb = 20.0;
+        constexpr uint16_t ue1Rnti = 1001;
+
+        const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+        const double singleInterfSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (1.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double halfInterfSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (0.5 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double dualInterfSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (2.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double npdcchR4SingleDb =
+            singleInterfSinrDb + 10.0 * std::log10(std::pow(4.0, 0.90));
+        const double npdcchR8DualDb = dualInterfSinrDb + 10.0 * std::log10(std::pow(8.0, 0.90));
+        const double npdcchR2CleanDb = targetSnrDb + 10.0 * std::log10(std::pow(2.0, 0.90));
+
+        auto enb1Node = CreateObject<Node>();
+        auto enb2Node = CreateObject<Node>();
+        auto enb3Node = CreateObject<Node>();
+        auto ue1Node = CreateObject<Node>();
+
+        auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto enb2Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto enb3Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+        enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        enb2Mob->SetPosition(Vector(600.0, 0.0, 0.0));
+        enb3Mob->SetPosition(Vector(300.0, 300.0, 0.0));
+        ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+        enb1Node->AggregateObject(enb1Mob);
+        enb2Node->AggregateObject(enb2Mob);
+        enb3Node->AggregateObject(enb3Mob);
+        ue1Node->AggregateObject(ue1Mob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetLoss(enb1Mob, ue1Mob, dlLossDb, true);
+        dlLoss->SetLoss(enb2Mob, ue1Mob, dlLossDb, true);
+        dlLoss->SetLoss(enb3Mob, ue1Mob, dlLossDb, true);
+        dlChannel->SetPropagationDelayModel(dlDelay);
+        dlChannel->AddPropagationLossModel(dlLoss);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetDefaultLoss(100.0);
+        ulChannel->SetPropagationDelayModel(ulDelay);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto makeEnb = [&](uint16_t cellId, Ptr<MobilityModel> mob) {
+            auto enb = CreateObject<NbIotEnbPhy>();
+            enb->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb->SetCellId(cellId);
+            enb->SetDlCenterFrequencyHz(dlFreqHz);
+            enb->SetUlCenterFrequencyHz(ulFreqHz);
+            enb->SetTxPowerDbm(enbTxPowerDbm);
+            enb->SetMobility(mob);
+            enb->SetTxChannel(dlChannel);
+            return enb;
+        };
+
+        auto enb1Phy = makeEnb(1, enb1Mob);
+        enb1Phy->SetChannel(ulChannel);
+        auto enb2Phy = makeEnb(2, enb2Mob);
+        auto enb3Phy = makeEnb(3, enb3Mob);
+
+        auto ue1Phy = CreateObject<NbIotUePhy>();
+        ue1Phy->SetCellId(1);
+        ue1Phy->SetImsi(1);
+        ue1Phy->SetRnti(ue1Rnti);
+        ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue1Phy->SetNoiseFigureDb(ueNfDb);
+        ue1Phy->SetMobility(ue1Mob);
+        ue1Phy->SetChannel(dlChannel);
+        ue1Phy->SetTxChannel(ulChannel);
+        ue1Phy->GetErrorModel()->AssignStreams(711);
+        ue1Phy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+        ue1Phy->SetDciRxCallback(MakeCallback(&DlDciObserver::OnDciRx, &dciObs));
+        ue1Phy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+        ue1Phy->SetGetDlHarqPriorSinrCallback(MakeCallback(&DlHarqSpy::OnGetPriorSinr, &harqSpy));
+        ue1Phy->SetUpdateDlHarqSinrCallback(MakeCallback(&DlHarqSpy::OnUpdateSinr, &harqSpy));
+        ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                           MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+        ue1Phy->TraceConnectWithoutContext("PhyState",
+                                           MakeCallback(&PhyStateObserver::OnStateChange,
+                                                        &stateObs));
+
+        cleanup.Track(enb1Phy);
+        cleanup.Track(enb2Phy);
+        cleanup.Track(enb3Phy);
+        cleanup.Track(ue1Phy);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        ue1Phy->StartOperation();
+
+        const NbIotDci interf2Dci = MakeDlDci(2001, 0, 7, 1, 0, true);
+        const NbIotDci interf3Dci = MakeDlDci(3001, 0, 7, 1, 0, true);
+        const NbIotDci dciClean = MakeDlDci(ue1Rnti, 6, 3, 1, 0, false);
+
+        // Window 2A (t=0..85 ms): Pre-sleep neighbor cell 2 [10, 70] preserved across
+        // EDRX_SLEEP [14, 22] -> SetPowerSavingState(IDLE) (eDRX PTW entry), while pre-sleep
+        // authorized NPDSCH [10, 30] is aborted and pre-sleep pending DL DCI (HARQ 1) is cleared.
+        const NbIotDci dci2aAborted = MakeDlDci(ue1Rnti, 13, 7, 2, 0, true);
+        const NbIotDci dci2aPreSleepPending = MakeDlDci(ue1Rnti, 13, 7, 1, 1, false, 16);
+        const NbIotDci dci2aPostWake = MakeDlDci(ue1Rnti, 13, 7, 1, 1, true);
+        NbIotPhyState stateAt18ms = NbIotPhyState::IDLE;
+        NbIotPhyState stateAt23ms = NbIotPhyState::EDRX_SLEEP;
+        NbIotPhyState stateAt58ms = NbIotPhyState::RX;
+
+        Simulator::Schedule(MilliSeconds(4), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dci2aAborted,
+                                           MilliSeconds(2)));
+        });
+        Simulator::Schedule(MilliSeconds(7), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dci2aPreSleepPending,
+                                           MilliSeconds(2)));
+        });
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dci2aAborted,
+                                           MilliSeconds(20),
+                                           Create<Packet>(32)));
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           6,
+                                           interf2Dci,
+                                           MilliSeconds(60)));
+        });
+        Simulator::Schedule(MilliSeconds(14),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::EDRX_SLEEP);
+        Simulator::Schedule(MilliSeconds(18), [&]() { stateAt18ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(22),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::IDLE);
+        Simulator::Schedule(MilliSeconds(23), [&]() { stateAt23ms = ue1Phy->GetState(); });
+        // Orphan NPDSCH matching pre-sleep DCI (HARQ 1): must be ignored because sleep cleared
+        // m_pendingDlDcis.
+        Simulator::Schedule(MilliSeconds(26), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci2aPreSleepPending,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+        Simulator::Schedule(MilliSeconds(38), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci2aPostWake,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(46), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci2aPostWake,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+        Simulator::Schedule(MilliSeconds(58), [&]() { stateAt58ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(75), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dciClean,
+                                           MilliSeconds(2)));
+        });
+
+        // Window 2B (t=100..160 ms): In-sleep neighbor cell 2 [105, 140] arrives DURING
+        // EDRX_SLEEP [100, 115] -> WakeUp(), producing exact 50% time-weighted overlap on
+        // [135, 145], while in-sleep serving NPDCCH [105, 125] and wakeup-straddling neighbor
+        // NPBCH [114.5, 115.5] are suppressed with zero PhyState transitions during sleep.
+        const NbIotDci dci2bPostWake = MakeDlDci(ue1Rnti, 13, 7, 1, 0, false);
+        NbIotPhyState stateAt110ms = NbIotPhyState::IDLE;
+
+        Simulator::Schedule(MilliSeconds(100),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::EDRX_SLEEP);
+        Simulator::Schedule(MilliSeconds(105), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           interf2Dci,
+                                           MilliSeconds(35)));
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           20,
+                                           dciClean,
+                                           MilliSeconds(20)));
+        });
+        Simulator::Schedule(MilliSeconds(110), [&]() { stateAt110ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MicroSeconds(114500), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb3Phy,
+                                           3,
+                                           0,
+                                           NbIotChannelType::NPBCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           64,
+                                           interf3Dci,
+                                           MilliSeconds(1)));
+        });
+        Simulator::Schedule(MilliSeconds(115), &NbIotUePhy::WakeUp, ue1Phy);
+        Simulator::Schedule(MilliSeconds(127), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci2bPostWake,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(135), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci2bPostWake,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+
+        // Window 2C (t=200..280 ms): PSM_SLEEP [205, 225] preserves BOTH pre-sleep neighbor
+        // cell 2 [200, 270] AND in-sleep neighbor cell 3 [210, 270] simultaneously (-3.03 dB
+        // dual-interferer SINR on [252, 262]), while suppressing in-sleep serving NPDCCH
+        // [210, 235] with zero PhyState transitions during PSM_SLEEP.
+        const NbIotDci dci2cPostPsm = MakeDlDci(ue1Rnti, 13, 7, 1, 1, false);
+        NbIotPhyState stateAt215ms = NbIotPhyState::IDLE;
+
+        Simulator::Schedule(MilliSeconds(200), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           7,
+                                           interf2Dci,
+                                           MilliSeconds(70)));
+        });
+        Simulator::Schedule(MilliSeconds(205),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::PSM_SLEEP);
+        Simulator::Schedule(MilliSeconds(210), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb3Phy,
+                                           3,
+                                           3001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           6,
+                                           interf3Dci,
+                                           MilliSeconds(60)));
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           25,
+                                           dciClean,
+                                           MilliSeconds(25)));
+        });
+        Simulator::Schedule(MilliSeconds(215), [&]() { stateAt215ms = ue1Phy->GetState(); });
+        Simulator::Schedule(MilliSeconds(225), &NbIotUePhy::WakeUp, ue1Phy);
+        Simulator::Schedule(MilliSeconds(240), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           8,
+                                           dci2cPostPsm,
+                                           MilliSeconds(8)));
+        });
+        Simulator::Schedule(MilliSeconds(252), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci2cPostPsm,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+
+        // Window 2D (t=300..380 ms): Chained PSM_SLEEP -> MO SendNprachPreamble (WakeUp -> TX
+        // [315, 320.6] -> SWITCHING [320.6, 321.6] -> IDLE) preserving in-sleep neighbor cell 2
+        // [305, 365] across all non-RX states, followed by clean expiry before [370, 372].
+        const NbIotDci dci2dPostChain = MakeDlDci(ue1Rnti, 13, 7, 1, 0, true);
+        bool nprach2dStarted = false;
+
+        Simulator::Schedule(MilliSeconds(300),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::PSM_SLEEP);
+        Simulator::Schedule(MilliSeconds(305), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb2Phy,
+                                           2,
+                                           2001,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           6,
+                                           interf2Dci,
+                                           MilliSeconds(60)));
+        });
+        Simulator::Schedule(MilliSeconds(315), [&]() {
+            nprach2dStarted = ue1Phy->SendNprachPreamble(0,
+                                                         NbIotCoverageLevel::CE0,
+                                                         NbIotNprachFormat::NPRACH_FORMAT_0,
+                                                         1,
+                                                         0);
+        });
+        Simulator::Schedule(MilliSeconds(330), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           4,
+                                           dci2dPostChain,
+                                           MilliSeconds(4)));
+        });
+        Simulator::Schedule(MilliSeconds(338), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDSCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           1,
+                                           dci2dPostChain,
+                                           MilliSeconds(10),
+                                           Create<Packet>(32)));
+        });
+        Simulator::Schedule(MilliSeconds(370), [&]() {
+            dlChannel->StartTx(MakeDlBurst(enb1Phy,
+                                           1,
+                                           ue1Rnti,
+                                           NbIotChannelType::NPDCCH,
+                                           dlFreqHz,
+                                           enbTxPowerDbm,
+                                           2,
+                                           dciClean,
+                                           MilliSeconds(2)));
+        });
+
+        Simulator::Stop(MilliSeconds(380));
+        Simulator::Run();
+
+        // Sleep state invariants
+        NS_TEST_ASSERT_MSG_EQ(nprach2dStarted,
+                              true,
+                              "MO NPRACH wakeup from PSM_SLEEP must start UL TX");
+        NS_TEST_EXPECT_MSG_EQ(stateAt18ms,
+                              NbIotPhyState::EDRX_SLEEP,
+                              "UE must be in EDRX_SLEEP at t=18 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt23ms,
+                              NbIotPhyState::IDLE,
+                              "SetPowerSavingState(IDLE) must wake UE to IDLE");
+        NS_TEST_EXPECT_MSG_EQ(stateAt58ms,
+                              NbIotPhyState::IDLE,
+                              "UE must return to IDLE after serving NPDSCH ends while pre-sleep "
+                              "neighbor interferer remains active");
+        NS_TEST_EXPECT_MSG_EQ(stateAt110ms,
+                              NbIotPhyState::EDRX_SLEEP,
+                              "DL bursts arriving during EDRX_SLEEP must not wake UE");
+        NS_TEST_EXPECT_MSG_EQ(stateAt215ms,
+                              NbIotPhyState::PSM_SLEEP,
+                              "DL bursts arriving during PSM_SLEEP must not wake UE");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateObs.CountTransitionsStrictlyBetween(MilliSeconds(100), MilliSeconds(115)),
+            0u,
+            "No PhyState transitions may occur during EDRX_SLEEP (100, 115) ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateObs.CountTransitionsStrictlyBetween(MilliSeconds(205), MilliSeconds(225)),
+            0u,
+            "No PhyState transitions may occur during PSM_SLEEP (205, 225) ms");
+        NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                              0u,
+                              "Neighbor NPBCH straddling EDRX_SLEEP -> WakeUp must not fire "
+                              "BeaconRxCallback");
+
+        // Exactly 12 serving RxTrace records across Windows 2A..2D (zero from aborted/orphan/sleep)
+        NS_TEST_ASSERT_MSG_EQ(ueRxObs.records.size(),
+                              12u,
+                              "Exactly 12 awake serving DL bursts must be evaluated across "
+                              "EDRX_SLEEP and PSM_SLEEP scenarios");
+
+        // Window 2A checks (pre-sleep interferer across EDRX_SLEEP -> SetPowerSavingState(IDLE))
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueRxObs.records[0].combinedSinrDb,
+                                  npdcchR2CleanDb,
+                                  0.15,
+                                  "Pre-sleep clean NPDCCH #1 must achieve +22.71 dB SNR");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ueRxObs.records[1].combinedSinrDb,
+                                  npdcchR2CleanDb,
+                                  0.15,
+                                  "Pre-sleep clean NPDCCH #2 must achieve +22.71 dB SNR");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[2].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 2 must be Window 2A post-wakeup NPDCCH (pre-sleep aborted "
+                              "and orphan NPDSCH bursts must be suppressed)");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[2].combinedSinrDb,
+            npdcchR4SingleDb,
+            0.15,
+            "Pre-sleep neighbor interferer must survive EDRX_SLEEP and degrade post-PTW NPDCCH "
+            "to +5.38 dB");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[3].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 3 must be Window 2A post-wakeup NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[3].success,
+                              false,
+                              "Preserved pre-sleep neighbor interferer must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[3].combinedSinrDb,
+            singleInterfSinrDb,
+            0.15,
+            "Window 2A post-wakeup NPDSCH must measure -0.04 dB SINR");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[4].combinedSinrDb,
+            npdcchR2CleanDb,
+            0.15,
+            "Pre-sleep neighbor interferer must expire cleanly before t=75 ms");
+
+        // Window 2B checks (in-sleep interferer across EDRX_SLEEP -> WakeUp, 50% overlap)
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[5].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 5 must be Window 2B post-WakeUp NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[5].combinedSinrDb,
+            npdcchR4SingleDb,
+            0.15,
+            "Neighbor interferer arriving during EDRX_SLEEP must degrade post-WakeUp NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[6].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 6 must be Window 2B post-WakeUp NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[6].success,
+                              false,
+                              "50% overlap from in-EDRX_SLEEP interferer must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[6].combinedSinrDb,
+            halfInterfSinrDb,
+            0.15,
+            "In-EDRX_SLEEP interferer ending mid-burst must yield exact 50% time-weighted SINR "
+            "(+2.92 dB)");
+
+        // Window 2C checks (dual pre-sleep + in-sleep interferers across PSM_SLEEP -> WakeUp)
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[7].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 7 must be Window 2C post-PSM NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[7].combinedSinrDb,
+            npdcchR8DualDb,
+            0.15,
+            "Both pre-PSM (cell 2) and in-PSM (cell 3) interferers must sum on post-PSM NPDCCH "
+            "(+5.10 dB)");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[8].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 8 must be Window 2C post-PSM NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[8].success,
+                              false,
+                              "Dual preserved PSM interferers must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[8].combinedSinrDb,
+            dualInterfSinrDb,
+            0.15,
+            "Both pre-PSM cell 2 and in-PSM cell 3 interferers must sum to -3.03 dB SINR");
+
+        // Window 2D checks (chained PSM_SLEEP -> WakeUp -> NPRACH TX -> SWITCHING -> IDLE)
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[9].channelType,
+                              NbIotChannelType::NPDCCH,
+                              "Record 9 must be Window 2D post-chain NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[9].combinedSinrDb,
+            npdcchR4SingleDb,
+            0.15,
+            "In-PSM interferer must survive chained PSM -> NPRACH TX -> SWITCHING -> IDLE");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[10].channelType,
+                              NbIotChannelType::NPDSCH,
+                              "Record 10 must be Window 2D post-chain NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ueRxObs.records[10].success,
+                              false,
+                              "Chained-transition preserved interferer must fail MCS 13 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[10].combinedSinrDb,
+            singleInterfSinrDb,
+            0.15,
+            "Window 2D post-chain NPDSCH must measure -0.04 dB SINR");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            ueRxObs.records[11].combinedSinrDb,
+            npdcchR2CleanDb,
+            0.15,
+            "Chained-transition interferer must expire cleanly before t=370 ms");
+
+        // Callback & HARQ isolation checks
+        NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
+                              8u,
+                              "Only the 8 awake serving NPDCCH bursts may deliver DCI callbacks");
+        NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
+                              4u,
+                              "Aborted pre-sleep and orphan post-sleep NPDSCH must not invoke "
+                              "NpdschRxCallback");
+        NS_TEST_EXPECT_MSG_EQ(npdschObs.successCount,
+                              0u,
+                              "All 4 interfered post-sleep MCS 13 NPDSCH bursts must fail");
+        NS_TEST_EXPECT_MSG_EQ(harqSpy.updateCount,
+                              4u,
+                              "Aborted pre-sleep and orphan post-sleep NPDSCH must not mutate DL "
+                              "HARQ soft buffer");
+    }
+
+    /**
+     * @brief Verify NTN multi-beam spot-beam roll-off (3GPP TR 36.763 Sec. 6.1) remains intact
+     * on preserved neighbor-beam DL interferers across both HD-FDD TX (100% overlap) and
+     * EDRX_SLEEP (50% time-weighted overlap).
+     */
+    void VerifyNtnSpotBeamRolloffPreservedAcrossHdFddAndSleep()
+    {
+        PhyRxTraceObserver ueRxObs;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxPowerDbm = 30.0;
+        constexpr double interfererPreBeamBoostDb = 12.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double targetSnrDb = 25.0;
+        constexpr uint16_t ue1Rnti = 1001;
+
+        const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+        auto satNode = CreateObject<Node>();
+        auto ue1Node = CreateObject<Node>();
+        auto beam2RefNode = CreateObject<Node>();
+
+        auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+        auto ue1Mob = NbIotHelper::InstallGroundGeocentricMobility(ue1Node, 0.0, 0.0, 0.0);
+        auto beam2RefMob =
+            NbIotHelper::InstallGroundGeocentricMobility(beam2RefNode, 0.0, 1.0, 0.0);
+
+        auto makeNtn = [&](Ptr<MobilityModel> beamCenterMob) {
+            auto ntn = CreateObject<NbIotNtnModel>();
+            ntn->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntn->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntn->SetSatelliteMobility(satMob);
+            ntn->SetCarrierFrequencyHz(dlFreqHz);
+            ntn->SetMinElevationDeg(10.0);
+            ntn->SetGnssPreCompensationEnabled(true);
+            ntn->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntn->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntn->SetAttribute("Beam3dBWidthDeg", DoubleValue(10.0));
+            auto geo = DynamicCast<GeocentricConstantPositionMobilityModel>(beamCenterMob);
+            NS_ASSERT(geo);
+            ntn->SetBeamCenterEcef(geo->GetGeocentricPosition());
+            return ntn;
+        };
+
+        auto ntn1 = makeNtn(ue1Mob);
+        auto ntn2 = makeNtn(beam2RefMob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetLoss(satMob, ue1Mob, dlLossDb, true);
+        dlChannel->SetPropagationDelayModel(dlDelay);
+        dlChannel->AddPropagationLossModel(dlLoss);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetDefaultLoss(150.0);
+        ulChannel->SetPropagationDelayModel(ulDelay);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enb1Phy = CreateObject<NbIotEnbPhy>();
+        enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb1Phy->SetCellId(1);
+        enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+        enb1Phy->SetMobility(satMob);
+        enb1Phy->SetNtnModel(ntn1);
+        enb1Phy->SetTxChannel(dlChannel);
+        enb1Phy->SetChannel(ulChannel);
+
+        auto enb2Phy = CreateObject<NbIotEnbPhy>();
+        enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb2Phy->SetCellId(2);
+        enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb2Phy->SetTxPowerDbm(enbTxPowerDbm + interfererPreBeamBoostDb);
+        enb2Phy->SetMobility(satMob);
+        enb2Phy->SetNtnModel(ntn2);
+        enb2Phy->SetTxChannel(dlChannel);
+
+        auto ue1Phy = CreateObject<NbIotUePhy>();
+        ue1Phy->SetCellId(1);
+        ue1Phy->SetImsi(1);
+        ue1Phy->SetRnti(ue1Rnti);
+        ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue1Phy->SetNoiseFigureDb(ueNfDb);
+        ue1Phy->SetMobility(ue1Mob);
+        ue1Phy->SetNtnModel(ntn1);
+        ue1Phy->SetChannel(dlChannel);
+        ue1Phy->SetTxChannel(ulChannel);
+        ue1Phy->GetErrorModel()->AssignStreams(712);
+        ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                           MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+        cleanup.Track(enb1Phy);
+        cleanup.Track(enb2Phy);
+        cleanup.Track(ue1Phy);
+        cleanup.Track(ntn1);
+        cleanup.Track(ntn2);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        ue1Phy->StartOperation();
+
+        const NbIotDci ul8msDci = MakeUlF1Dci(ue1Rnti, 6);
+        const NbIotDci dlDciTx = MakeDlDci(ue1Rnti, 13, 7, 1, 0, true);
+        const NbIotDci dlDciSleep = MakeDlDci(ue1Rnti, 13, 7, 1, 1, true);
+        const NbIotDci beam2InterfDci = MakeDlDci(2001, 0, 7, 4, 0, true); // 40 ms
+
+        bool ntnTxStarted = false;
+        double rolloffAt50ms = 0.0;
+        double rolloffAt140ms = 0.0;
+
+        // NTN-3A: Neighbor Beam 2 40 ms burst transmitted at t=22 ms arrives at UE1 at ~24.0 ms
+        // squarely inside UE1 HD-FDD TX [20, 28] ms, then overlaps Beam 1 NPDSCH [44.0, 54.0] ms
+        // by 100% with Beam 2 parabolic roll-off (~ -13.25 dB).
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            ntnTxStarted = ue1Phy->SendNpuschF1(ul8msDci, Create<Packet>(16));
+        });
+        Simulator::Schedule(MilliSeconds(22),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb2Phy,
+                            beam2InterfDci,
+                            nullptr);
+        Simulator::Schedule(MilliSeconds(30),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enb1Phy,
+                            dlDciTx,
+                            static_cast<uint16_t>(8));
+        Simulator::Schedule(MilliSeconds(42),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb1Phy,
+                            dlDciTx,
+                            Create<Packet>(32));
+        Simulator::Schedule(MilliSeconds(50),
+                            [&]() { rolloffAt50ms = ntn2->ComputeBeamRolloffDb(ue1Mob); });
+
+        // NTN-3B: Neighbor Beam 2 40 ms burst arrives at UE1 at ~102.0 ms BEFORE EDRX_SLEEP
+        // [106, 116] ms, survives EDRX_SLEEP -> WakeUp(), and overlaps Beam 1 NPDSCH
+        // [137.0, 147.0] ms by exactly 50% (ending at ~142.0 ms) with Beam 2 roll-off intact.
+        Simulator::Schedule(MilliSeconds(100),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb2Phy,
+                            beam2InterfDci,
+                            nullptr);
+        Simulator::Schedule(MilliSeconds(106),
+                            &NbIotUePhy::SetPowerSavingState,
+                            ue1Phy,
+                            NbIotPhyState::EDRX_SLEEP);
+        Simulator::Schedule(MilliSeconds(116), &NbIotUePhy::WakeUp, ue1Phy);
+        Simulator::Schedule(MilliSeconds(120),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enb1Phy,
+                            dlDciSleep,
+                            static_cast<uint16_t>(8));
+        Simulator::Schedule(MilliSeconds(135),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb1Phy,
+                            dlDciSleep,
+                            Create<Packet>(32));
+        Simulator::Schedule(MilliSeconds(140),
+                            [&]() { rolloffAt140ms = ntn2->ComputeBeamRolloffDb(ue1Mob); });
+
+        Simulator::Stop(MilliSeconds(165));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(ntnTxStarted, true, "NTN UE1 HD-FDD UL TX must start cleanly");
+        NS_TEST_ASSERT_MSG_LT(rolloffAt50ms,
+                              -10.0,
+                              "UE1 must lie in Beam 2 parabolic roll-off zone at t=50 ms");
+        NS_TEST_ASSERT_MSG_GT(rolloffAt50ms,
+                              -16.0,
+                              "Beam 2 roll-off at t=50 ms must remain above -16 dB");
+
+        std::vector<PhyRxRecord> dlNpdsch;
+        for (const auto& rec : ueRxObs.records)
+        {
+            if (rec.rnti == ue1Rnti && rec.channelType == NbIotChannelType::NPDSCH)
+            {
+                dlNpdsch.push_back(rec);
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(dlNpdsch.size(),
+                              2u,
+                              "UE1 must trace both NTN Beam 1 NPDSCH bursts across TX and sleep");
+
+        const double expectedTxSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (NbIotSpec::DbToLinear(interfererPreBeamBoostDb + rolloffAt50ms) +
+                   NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double expectedSleep50PctSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (0.5 * NbIotSpec::DbToLinear(interfererPreBeamBoostDb + rolloffAt140ms) +
+                   NbIotSpec::DbToLinear(-targetSnrDb)));
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            dlNpdsch[0].combinedSinrDb,
+            expectedTxSinrDb,
+            0.20,
+            "Preserved in-TX NTN Beam 2 interferer must apply exact parabolic beam roll-off "
+            "(~+1.2 dB, neither dropped +25 dB nor unattenuated -12 dB)");
+        NS_TEST_EXPECT_MSG_EQ(dlNpdsch[0].success,
+                              false,
+                              "Preserved in-TX NTN Beam 2 interferer must fail MCS 13 NPDSCH");
+
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            dlNpdsch[1].combinedSinrDb,
+            expectedSleep50PctSinrDb,
+            0.20,
+            "Preserved pre-EDRX_SLEEP NTN Beam 2 interferer must apply exact 50% time-weighting "
+            "and parabolic beam roll-off (~+4.2 dB)");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlNpdsch[1].success,
+            false,
+            "Preserved pre-EDRX_SLEEP NTN Beam 2 interferer must fail MCS 13 NPDSCH");
+    }
+
+    void DoRun() override
+    {
+        VerifyInterfererPreservedAcrossHdFddTxAndSwitching();
+        VerifyInterfererPreservedAcrossEdrxAndPsmSleep();
+        VerifyNtnSpotBeamRolloffPreservedAcrossHdFddAndSleep();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for Rel-17 NB-IoT NTN geometry, timing, Doppler, and payload models.
  */
 class NbIotNtnModelTestSuite : public TestSuite
@@ -4577,6 +6196,7 @@ class NbIotNtnModelTestSuite : public TestSuite
                     TestCase::Duration::QUICK);
         AddTestCase(new NbIotSib31NpdschAndDlSelfInterferenceTestCase(),
                     TestCase::Duration::QUICK);
+        AddTestCase(new NbIotUeDlInterfererPreservationTestCase(), TestCase::Duration::QUICK);
     }
 };
 
