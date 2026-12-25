@@ -226,6 +226,7 @@ class NbIotPhy : public SpectrumPhy
         Time endTime{Seconds(0)};                     ///< Arrival end time
         bool collided{false};                         ///< True if NPRACH preamble collided
         bool dlDciAuthorized{false};                  ///< True if non-SI NPDSCH matched DL DCI
+        bool demodulable{true};                       ///< True if burst is actively demodulated
         Time lastInterfUpdateTime{Seconds(0)};        ///< Last timestamp of interference integration
         double interferenceEnergyJ{0.0};              ///< Time-integrated interference energy (J)
         EventId endEvent{};                           ///< Scheduled EndRx event
@@ -827,6 +828,19 @@ class NbIotUePhy : public NbIotPhy
      * @param now Current simulation timestamp.
      */
     void PruneExpiredPendingDlDcis(Time now);
+
+    /**
+     * @brief Abort UE demodulation of in-flight DL bursts while retaining their RF air-time
+     * occupancy in m_activeRx for co-channel interference tracking.
+     */
+    void AbortActiveDlReceptions();
+
+    /**
+     * @brief Check whether any entry in m_activeRx is actively being demodulated by this UE.
+     *
+     * @return True if at least one active reception is demodulable.
+     */
+    bool HasActiveUeReception() const;
 
     /**
      * @brief Common helper to transmit an UL burst with HD-FDD enforcement and NTN pre-comp.

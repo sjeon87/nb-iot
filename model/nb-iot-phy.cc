@@ -534,11 +534,14 @@ NbIotPhy::IntegrateActiveInterference(Time now)
         {
             continue;
         }
-        const Time intervalEnd = std::min(now, rx.endTime);
-        if (intervalEnd > rx.lastInterfUpdateTime)
+        if (rx.demodulable)
         {
-            const double dtSec = (intervalEnd - rx.lastInterfUpdateTime).GetSeconds();
-            rx.interferenceEnergyJ += ComputeInterferenceWatts(rx) * dtSec;
+            const Time intervalEnd = std::min(now, rx.endTime);
+            if (intervalEnd > rx.lastInterfUpdateTime)
+            {
+                const double dtSec = (intervalEnd - rx.lastInterfUpdateTime).GetSeconds();
+                rx.interferenceEnergyJ += ComputeInterferenceWatts(rx) * dtSec;
+            }
         }
         rx.lastInterfUpdateTime = now;
     }
@@ -1596,21 +1599,49 @@ NbIotUePhy::ConsumeMatchingPendingDlDci(const NbIotSpectrumSignalParameters& par
 }
 
 void
+NbIotUePhy::AbortActiveDlReceptions()
+{
+    for (auto& rx : m_activeRx)
+    {
+        rx.demodulable = false;
+        rx.dlDciAuthorized = false;
+    }
+}
+
+bool
+NbIotUePhy::HasActiveUeReception() const
+{
+    for (const auto& rx : m_activeRx)
+    {
+        if (rx.demodulable)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
 NbIotUePhy::SetPowerSavingState(NbIotPhyState sleepState)
 {
     if (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING)
     {
         return;
     }
-    // Cancel active DL receptions and pending DL assignments when entering sleep
+    // Entering eDRX or PSM sleep aborts active UE DL demodulation and clears pending DL
+    // assignments (3GPP TR 36.824 Sec. 6), while preserving RF air-time occupancy in m_activeRx
+    // so ongoing co-channel interferers remain accounted for after wakeup.
     if (sleepState == NbIotPhyState::EDRX_SLEEP || sleepState == NbIotPhyState::PSM_SLEEP)
     {
-        for (auto& rx : m_activeRx)
-        {
-            rx.endEvent.Cancel();
-        }
-        m_activeRx.clear();
+        AbortActiveDlReceptions();
         m_pendingDlDcis.clear();
+        SetState(sleepState);
+        return;
+    }
+    if (sleepState == NbIotPhyState::IDLE)
+    {
+        WakeUp();
+        return;
     }
     SetState(sleepState);
 }
@@ -1676,12 +1707,9 @@ NbIotUePhy::TransmitUlBurst(Ptr<NbIotSpectrumSignalParameters> params, Time dura
         params->extraBeamGainDb = m_ntnModel->ComputeBeamRolloffDb(m_mobility);
     }
 
-    // HD-FDD Type B: starting TX aborts any active DL RX
-    for (auto& rx : m_activeRx)
-    {
-        rx.endEvent.Cancel();
-    }
-    m_activeRx.clear();
+    // HD-FDD Type B: starting TX aborts active UE DL demodulation while preserving RF
+    // air-time occupancy in m_activeRx for co-channel interference tracking.
+    AbortActiveDlReceptions();
 
     params->cellId = m_cellId;
     params->senderImsi = m_imsi;
@@ -1813,19 +1841,8 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
         return;
     }
 
-    // Only receive DL channels
-    if (nbParams->channelType != NbIotChannelType::NPBCH &&
-        nbParams->channelType != NbIotChannelType::NPSS_NSSS &&
-        nbParams->channelType != NbIotChannelType::NPDCCH &&
-        nbParams->channelType != NbIotChannelType::NPDSCH)
-    {
-        return;
-    }
-
-    // HD-FDD Type B and power-saving state enforcement:
-    // Cannot receive DL during TX, HD-FDD switching guard, eDRX sleep, or PSM deep sleep
-    if (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING ||
-        m_state == NbIotPhyState::EDRX_SLEEP || m_state == NbIotPhyState::PSM_SLEEP)
+    // Only track and receive DL channels
+    if (!IsDlChannel(nbParams->channelType))
     {
         return;
     }
@@ -1839,6 +1856,7 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
     rx.startTime = now;
     rx.endTime = now + nbParams->duration;
     rx.lastInterfUpdateTime = now;
+    rx.demodulable = false;
     MapSignalBandsToRxGrid(nbParams->scs,
                            nbParams->startTone,
                            nbParams->numTones,
@@ -1846,40 +1864,53 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
                            rx.rxStartBand,
                            rx.rxNumBands);
 
-    // Only enter RX state if burst is broadcast, serving-cell SI, or addressed to this UE
-    // (non-SI NPDSCH consumes a matching decoded DL DCI one-shot at StartRx per TS 36.213
-    // Sec. 16.4 so in-flight bursts are immune to later pruning or duplicate-burst stealing).
-    const bool isServingCell = (m_cellId == 0 || nbParams->cellId == m_cellId);
-    const bool isSyncOrBch = (nbParams->channelType == NbIotChannelType::NPBCH ||
-                              nbParams->channelType == NbIotChannelType::NPSS_NSSS);
-    const bool isBroadcastSib31 =
-        isServingCell && (nbParams->channelType == NbIotChannelType::NPDSCH) &&
-        nbParams->sib31.valid && (nbParams->rnti == 0 || nbParams->rnti == NB_IOT_SI_RNTI);
-    const bool isPaging =
-        isServingCell && (nbParams->rnti == 0) && (nbParams->dci.format == NbIotDciFormat::DCI_N2);
-    const bool matchesRnti = isServingCell && (m_rnti != 0 && nbParams->rnti == m_rnti);
-    const bool matchesRaRnti =
-        isServingCell && (m_raRnti != 0 && nbParams->rnti == m_raRnti && nbParams->dci.isRar);
-    const bool isInitialRaRar =
-        isServingCell && (m_rnti == 0 && m_raRnti != 0 && nbParams->dci.isRar);
-
-    bool isForMe = isSyncOrBch || isBroadcastSib31;
-    if (!isForMe && (isPaging || matchesRnti || matchesRaRnti || isInitialRaRar))
+    // HD-FDD Type B and power-saving state enforcement (3GPP TS 36.211 Sec. 10.2,
+    // TS 36.213 Sec. 16.4, TR 36.824 Sec. 6): during TX, SWITCHING, eDRX sleep, or PSM deep
+    // sleep the UE cannot demodulate DL bursts, consume pending DL DCIs, or enter RX state,
+    // while incoming bursts remain tracked in m_activeRx until EndRx for co-channel RF
+    // interference evaluation.
+    const bool rxBlocked =
+        (m_state == NbIotPhyState::TX || m_state == NbIotPhyState::SWITCHING ||
+         m_state == NbIotPhyState::EDRX_SLEEP || m_state == NbIotPhyState::PSM_SLEEP);
+    if (!rxBlocked)
     {
-        if (nbParams->channelType == NbIotChannelType::NPDSCH)
-        {
-            rx.dlDciAuthorized = ConsumeMatchingPendingDlDci(*nbParams, rx.startTime);
-            isForMe = rx.dlDciAuthorized;
-        }
-        else
-        {
-            isForMe = true;
-        }
-    }
+        // Only enter RX state and demodulate if burst is broadcast, serving-cell SI, or
+        // addressed to this UE (non-SI NPDSCH consumes a matching decoded DL DCI one-shot at
+        // StartRx per TS 36.213 Sec. 16.4 so in-flight bursts are immune to later pruning or
+        // duplicate-burst stealing).
+        const bool isServingCell = (m_cellId == 0 || nbParams->cellId == m_cellId);
+        const bool isSyncOrBch = (nbParams->channelType == NbIotChannelType::NPBCH ||
+                                  nbParams->channelType == NbIotChannelType::NPSS_NSSS);
+        const bool isBroadcastSib31 =
+            isServingCell && (nbParams->channelType == NbIotChannelType::NPDSCH) &&
+            nbParams->sib31.valid && (nbParams->rnti == 0 || nbParams->rnti == NB_IOT_SI_RNTI);
+        const bool isPaging = isServingCell && (nbParams->rnti == 0) &&
+                              (nbParams->dci.format == NbIotDciFormat::DCI_N2);
+        const bool matchesRnti = isServingCell && (m_rnti != 0 && nbParams->rnti == m_rnti);
+        const bool matchesRaRnti =
+            isServingCell && (m_raRnti != 0 && nbParams->rnti == m_raRnti && nbParams->dci.isRar);
+        const bool isInitialRaRar =
+            isServingCell && (m_rnti == 0 && m_raRnti != 0 && nbParams->dci.isRar);
 
-    if (isForMe && m_state == NbIotPhyState::IDLE)
-    {
-        SetState(NbIotPhyState::RX);
+        bool isForMe = isSyncOrBch || isBroadcastSib31;
+        if (!isForMe && (isPaging || matchesRnti || matchesRaRnti || isInitialRaRar))
+        {
+            if (nbParams->channelType == NbIotChannelType::NPDSCH)
+            {
+                rx.dlDciAuthorized = ConsumeMatchingPendingDlDci(*nbParams, rx.startTime);
+                isForMe = rx.dlDciAuthorized;
+            }
+            else
+            {
+                isForMe = true;
+            }
+        }
+
+        rx.demodulable = isForMe;
+        if (rx.demodulable && m_state == NbIotPhyState::IDLE)
+        {
+            SetState(NbIotPhyState::RX);
+        }
     }
 
     rx.endEvent = Simulator::Schedule(nbParams->duration, &NbIotUePhy::EndRx, this, rx.rxId);
@@ -1901,14 +1932,16 @@ NbIotUePhy::EndRx(uint64_t rxId)
     IntegrateActiveInterference(Simulator::Now());
 
     ActiveReception rx = *it;
-    const double durationSec = (rx.endTime - rx.startTime).GetSeconds();
-    const double interfW = (durationSec > 0.0) ? (rx.interferenceEnergyJ / durationSec)
-                                               : ComputeInterferenceWatts(rx);
     m_activeRx.erase(it);
 
-    if (m_activeRx.empty() && m_state == NbIotPhyState::RX)
+    if (m_state == NbIotPhyState::RX && !HasActiveUeReception())
     {
         SetState(NbIotPhyState::IDLE);
+    }
+
+    if (!rx.demodulable)
+    {
+        return;
     }
 
     auto p = rx.params;
@@ -1916,6 +1949,10 @@ NbIotUePhy::EndRx(uint64_t rxId)
     {
         return;
     }
+
+    const double durationSec = (rx.endTime - rx.startTime).GetSeconds();
+    const double interfW = (durationSec > 0.0) ? (rx.interferenceEnergyJ / durationSec)
+                                               : ComputeInterferenceWatts(rx);
 
     const bool isServingCell = (m_cellId == 0 || p->cellId == m_cellId);
 
