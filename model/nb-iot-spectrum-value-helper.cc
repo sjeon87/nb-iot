@@ -42,19 +42,17 @@ NbIotSpectrumValueHelper::GetSpectrumModel(double centerFreqHz, NbIotSubcarrierS
         return it->second;
     }
 
-    const uint8_t numSubcarriers = (scs == NbIotSubcarrierSpacing::SCS_3_75_KHZ)
-                                       ? NB_IOT_NUM_SUBCARRIERS_3_75KHZ
-                                       : NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    const uint8_t numSubcarriers = NbIotSpec::GetNumSubcarriers(scs);
     const double scsHz = NbIotSpec::GetScsHz(scs);
     const double startFreqHz = centerFreqHz - 0.5 * NB_IOT_CARRIER_BANDWIDTH_HZ;
 
     Bands bands;
     bands.reserve(numSubcarriers);
-    for (uint8_t i = 0; i < numSubcarriers; ++i)
+    for (uint16_t i = 0; i < numSubcarriers; ++i)
     {
         BandInfo bi;
         bi.fl = startFreqHz + static_cast<double>(i) * scsHz;
-        bi.fh = bi.fl + scsHz;
+        bi.fh = startFreqHz + static_cast<double>(i + 1) * scsHz;
         bi.fc = 0.5 * (bi.fl + bi.fh);
         bands.push_back(bi);
     }
@@ -83,7 +81,8 @@ NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(double centerFreqHz,
     const double activeBwHz = NbIotSpec::GetBandwidthHz(scs, clampedNum);
     const double psdWPerHz = totalPowerWatts / activeBwHz;
 
-    for (uint8_t i = clampedStart; i < clampedStart + clampedNum; ++i)
+    const uint16_t endTone = static_cast<uint16_t>(clampedStart) + clampedNum;
+    for (uint16_t i = clampedStart; i < endTone; ++i)
     {
         (*psd)[i] = psdWPerHz;
     }
@@ -122,13 +121,16 @@ NbIotSpectrumValueHelper::IntegratePowerWatts(Ptr<const SpectrumValue> psd,
         return 0.0;
     }
 
-    uint8_t begin = std::min<uint8_t>(startTone, numBands);
-    uint8_t end = (numTones == 0) ? numBands : std::min<uint8_t>(begin + numTones, numBands);
+    const uint16_t begin = std::min<uint16_t>(startTone, numBands);
+    const uint16_t end =
+        (numTones == 0)
+            ? static_cast<uint16_t>(numBands)
+            : std::min<uint16_t>(static_cast<uint16_t>(begin + numTones), numBands);
 
     double totalWatts = 0.0;
     auto bandIt = psd->ConstBandsBegin();
     auto valIt = psd->ConstValuesBegin();
-    for (uint8_t i = 0; i < end; ++i, ++bandIt, ++valIt)
+    for (uint16_t i = 0; i < end; ++i, ++bandIt, ++valIt)
     {
         if (i >= begin)
         {

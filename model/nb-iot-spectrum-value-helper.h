@@ -20,11 +20,13 @@ namespace ns3
 
 /**
  * @ingroup nb-iot
- * @brief Creates 180 kHz NB-IoT SpectrumModels (15 kHz and 3.75 kHz SCS) and TX/Noise PSDs.
+ * @brief Creates 180 kHz NB-IoT SpectrumModels (15 kHz, 3.75 kHz, and 1.25 kHz SCS) and
+ * TX/Noise PSDs.
  *
- * A single 180 kHz NB-IoT PRB is represented either as:
+ * A single 180 kHz NB-IoT PRB is represented as:
  * - 12 subbands of 15 kHz each (DL channels and UL 15 kHz single/multi-tone)
- * - 48 subbands of 3.75 kHz each (UL 3.75 kHz single-tone and NPRACH)
+ * - 48 subbands of 3.75 kHz each (UL 3.75 kHz single-tone and NPRACH Format 0/1)
+ * - 144 subbands of 1.25 kHz each (NPRACH Format 2 per 3GPP TS 36.211 Table 10.1.6.1-1)
  */
 class NbIotSpectrumValueHelper
 {
@@ -33,7 +35,7 @@ class NbIotSpectrumValueHelper
      * @brief Get or create a cached SpectrumModel for an NB-IoT 180 kHz carrier.
      *
      * @param centerFreqHz Carrier center frequency in Hz.
-     * @param scs Subcarrier spacing (15 kHz or 3.75 kHz).
+     * @param scs Subcarrier spacing (15 kHz, 3.75 kHz, or 1.25 kHz).
      * @return Ptr to the SpectrumModel.
      */
     static Ptr<SpectrumModel> GetSpectrumModel(double centerFreqHz, NbIotSubcarrierSpacing scs);

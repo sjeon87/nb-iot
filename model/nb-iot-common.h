@@ -36,6 +36,9 @@ constexpr uint8_t NB_IOT_NUM_SUBCARRIERS_15KHZ = 12;
 /// Number of 3.75 kHz subcarriers in 1 NB-IoT PRB.
 constexpr uint8_t NB_IOT_NUM_SUBCARRIERS_3_75KHZ = 48;
 
+/// Number of 1.25 kHz subcarriers in 1 NB-IoT PRB (NPRACH Format 2).
+constexpr uint8_t NB_IOT_NUM_SUBCARRIERS_1_25KHZ = 144;
+
 /// Thermal noise spectral density kT at 290 K in dBm/Hz.
 constexpr double NB_IOT_THERMAL_NOISE_DBM_HZ = -174.0;
 
@@ -63,7 +66,8 @@ enum class NbIotDeploymentMode : uint8_t
 enum class NbIotSubcarrierSpacing : uint8_t
 {
     SCS_15_KHZ = 0,   ///< 15 kHz SCS (DL and UL multi-tone / single-tone)
-    SCS_3_75_KHZ = 1  ///< 3.75 kHz SCS (UL single-tone and NPRACH Format 0/1)
+    SCS_3_75_KHZ = 1, ///< 3.75 kHz SCS (UL single-tone and NPRACH Format 0/1)
+    SCS_1_25_KHZ = 2  ///< 1.25 kHz SCS (NPRACH Format 2 per 3GPP TS 36.211 Table 10.1.6.1-1)
 };
 
 /**
@@ -198,7 +202,7 @@ struct NbIotCeConfig
 {
     NbIotCoverageLevel level{NbIotCoverageLevel::CE0}; ///< CE level identifier
     double rsrpThresholdDbm{-115.0};                   ///< Min RSRP to select this CE level (dBm)
-    uint8_t nprachSubcarrierOffset{0};                 ///< First NPRACH subcarrier index (0..47)
+    uint8_t nprachSubcarrierOffset{0};                 ///< First NPRACH tone (0..47 or 0..143)
     uint8_t nprachNumSubcarriers{12};                  ///< Number of NPRACH preambles in this CE
     uint32_t nprachPeriodicityMs{160};                 ///< NPRACH periodicity (ms)
     uint16_t nprachRepetitions{1};                     ///< NPRACH preamble repetitions
@@ -322,12 +326,29 @@ class NbIotSpec
     static double GetNpuschF2DurationMs(NbIotSubcarrierSpacing scs);
 
     /**
-     * @brief Get NPRACH single-repetition duration (4 symbol groups) in ms.
+     * @brief Get NPRACH single-repetition duration in ms per 3GPP TS 36.211 Table 10.1.6.1-1
+     * (4 symbol groups for Format 0/1, 6 symbol groups for Format 2).
      *
      * @param format NPRACH format (0, 1, or 2).
      * @return Duration of one NPRACH repetition in ms.
      */
     static double GetNprachRepetitionDurationMs(NbIotNprachFormat format);
+
+    /**
+     * @brief Get NPRACH subcarrier spacing per 3GPP TS 36.211 Table 10.1.6.1-1.
+     *
+     * @param format NPRACH format (0, 1, or 2).
+     * @return 3.75 kHz SCS for Format 0/1, 1.25 kHz SCS for Format 2.
+     */
+    static NbIotSubcarrierSpacing GetNprachScs(NbIotNprachFormat format);
+
+    /**
+     * @brief Get total number of subcarriers in a 180 kHz NB-IoT PRB for a given SCS.
+     *
+     * @param scs Subcarrier spacing enum.
+     * @return 12 (15 kHz), 48 (3.75 kHz), or 144 (1.25 kHz).
+     */
+    static uint8_t GetNumSubcarriers(NbIotSubcarrierSpacing scs);
 
     /**
      * @brief Get NPRACH cyclic prefix duration in microseconds.
@@ -349,7 +370,7 @@ class NbIotSpec
      * @brief Get subcarrier spacing in Hz.
      *
      * @param scs Subcarrier spacing enum.
-     * @return 15000.0 or 3750.0 Hz.
+     * @return 15000.0, 3750.0, or 1250.0 Hz.
      */
     static double GetScsHz(NbIotSubcarrierSpacing scs);
 

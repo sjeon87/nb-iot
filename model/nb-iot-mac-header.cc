@@ -182,9 +182,13 @@ NbIotMacHeader::Serialize(Buffer::Iterator start) const
     case NbIotMacPduType::RAR: {
         start.WriteU8(kRarTypeBit | static_cast<uint8_t>(m_preambleId & 0x3Fu));
         start.WriteHtonU16(m_assignedRnti);
-        const uint32_t ceAndTa = (static_cast<uint32_t>(m_ceLevel & 0x03u) << 30) |
-                                 (m_taCommandUs & 0x3FFFFFFFu);
-        start.WriteHtonU32(ceAndTa);
+        // Bits 31..30: CE level, bits 29..28: upper 2 bits of Format 2 preamble ID (0..143),
+        // bits 27..0: TA command in microseconds (up to ~268 s).
+        const uint32_t cePreambleAndTa =
+            (static_cast<uint32_t>(m_ceLevel & 0x03u) << 30) |
+            (static_cast<uint32_t>((m_preambleId >> 6) & 0x03u) << 28) |
+            (m_taCommandUs & 0x0FFFFFFFu);
+        start.WriteHtonU32(cePreambleAndTa);
         break;
     }
     case NbIotMacPduType::MSG3_RRC_REQ: {
@@ -263,12 +267,14 @@ NbIotMacHeader::Deserialize(Buffer::Iterator start)
             return 1;
         }
         m_pduType = static_cast<uint8_t>(NbIotMacPduType::RAR);
-        m_preambleId = b0 & 0x3Fu;
+        const uint16_t preambleLow = b0 & 0x3Fu;
         m_assignedRnti = start.ReadNtohU16();
         m_rnti = m_assignedRnti;
-        const uint32_t ceAndTa = start.ReadNtohU32();
-        m_ceLevel = static_cast<uint8_t>((ceAndTa >> 30) & 0x03u);
-        m_taCommandUs = ceAndTa & 0x3FFFFFFFu;
+        const uint32_t cePreambleAndTa = start.ReadNtohU32();
+        m_ceLevel = static_cast<uint8_t>((cePreambleAndTa >> 30) & 0x03u);
+        const uint16_t preambleHigh = static_cast<uint16_t>((cePreambleAndTa >> 28) & 0x03u);
+        m_preambleId = static_cast<uint16_t>((preambleHigh << 6) | preambleLow);
+        m_taCommandUs = cePreambleAndTa & 0x0FFFFFFFu;
         return 7u;
     }
 
