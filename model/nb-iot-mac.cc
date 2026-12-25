@@ -97,6 +97,26 @@ ComputeMaxUlPayloadBytes(uint32_t tbsBits)
     return (tbsBytes > hdrNoBsr) ? (tbsBytes - hdrNoBsr) : 0u;
 }
 
+/**
+ * @brief Compute retxBSR-Timer safety delay covering RTT, K_offset, and one CE UL TB.
+ *
+ * @param oneWayDelay Estimated one-way propagation delay.
+ * @param kOffsetMs Active Rel-17 NTN K_offset in ms.
+ * @param ceCfg Active CE level configuration.
+ * @return Safety timer duration before triggering RA-SR recovery.
+ */
+Time
+ComputeBsrSafetyDelay(Time oneWayDelay, uint32_t kOffsetMs, const NbIotCeConfig& ceCfg)
+{
+    const double ulTbDurMs = NbIotSpec::GetNpuschF1DurationMs(ceCfg.ulScs,
+                                                              ceCfg.defaultUlTones,
+                                                              ceCfg.defaultUlRuIndex,
+                                                              ceCfg.npuschRepetitions);
+    return oneWayDelay * 2 +
+           MilliSeconds(kOffsetMs + static_cast<uint32_t>(ceCfg.npdcchRepetitions) +
+                        static_cast<uint32_t>(std::ceil(ulTbDurMs)) + 300);
+}
+
 } // namespace
 
 // ========================================================================= //
@@ -731,17 +751,21 @@ NbIotEnbMac::HandleNprachRx(uint64_t imsi,
 {
     NS_LOG_FUNCTION(this << imsi << preambleId << ceLevel << sinrDb);
 
-    // Allocate temporary C-RNTI and initialize context
-    uint16_t tempRnti = m_nextRnti++;
+    // Reuse existing C-RNTI for connected/known UEs (e.g., connected-mode RA-SR) or allocate new
+    uint16_t tempRnti = 0;
     if (auto itExisting = m_imsiToRnti.find(imsi); itExisting != m_imsiToRnti.end())
     {
         tempRnti = itExisting->second;
+    }
+    else
+    {
+        tempRnti = m_nextRnti++;
     }
 
     auto& ctx = m_ueContexts[tempRnti];
     ctx.rnti = tempRnti;
     ctx.ceLevel = ceLevel;
-    ctx.lastActivity = Simulator::Now();
+    RefreshUeActivity(ctx);
     if (!ctx.dlHarq)
     {
         ctx.dlHarq = CreateObject<NbIotHarqManager>();
@@ -784,12 +808,33 @@ NbIotEnbMac::HandleNprachRx(uint64_t imsi,
     rarDci.preambleId = preambleId;
 
     ScheduleDlTransmission(ctx, rarDci, rarPkt, ceCfg.npdcchRepetitions);
+
+    // Reserve predicted UE Msg3 UL TX window so eNB avoids scheduling overlapping DL grants
+    // during connected-mode RA-SR (HD-FDD Type B avoidance).
+    if (m_phy && m_dlBusyUntil >= MilliSeconds(1))
+    {
+        const Time oneWay = EstimateOneWayDelay();
+        const Time rarEndAtUe = (m_dlBusyUntil - MilliSeconds(1)) + oneWay;
+        const uint8_t msg3Mcs = std::min<uint8_t>(ceCfg.defaultUlMcs, 4);
+        NbIotMacHeader msg3Probe;
+        msg3Probe.SetPduType(NbIotMacPduType::MSG3_RRC_REQ);
+        msg3Probe.SetHasBsr(true);
+        const uint8_t msg3RuIdx = SelectMinUlRuIndex(msg3Mcs, msg3Probe.GetSerializedSize());
+        const double msg3DurMs = NbIotSpec::GetNpuschF1DurationMs(ceCfg.ulScs,
+                                                                  ceCfg.defaultUlTones,
+                                                                  msg3RuIdx,
+                                                                  ceCfg.npuschRepetitions);
+        const Time msg3Start = rarEndAtUe + MilliSeconds(8);
+        AddUeUlWindow(ctx,
+                      msg3Start,
+                      msg3Start + MilliSeconds(msg3DurMs + NB_IOT_HD_FDD_SWITCH_MS + 2.0));
+    }
 }
 
 void
 NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
                               uint8_t harqId,
-                              bool /* ndi */,
+                              bool ndi,
                               Ptr<Packet> packet,
                               bool success,
                               double sinrDb)
@@ -815,11 +860,21 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
         }
     };
 
+    auto matchesActiveUlHarq = [&ctx, harqId, ndi]() {
+        if (!ctx.ulHarq || ctx.ulHarq->IsProcessFeedbackDisabled(harqId) ||
+            harqId >= ctx.ulHarq->GetNumProcesses())
+        {
+            return false;
+        }
+        const auto& proc = ctx.ulHarq->GetProcess(harqId);
+        return proc.busy && proc.ndi == ndi;
+    };
+
     if (!success || !packet)
     {
-        reconcileUlGrant();
-        if (ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId))
+        if (matchesActiveUlHarq())
         {
+            reconcileUlGrant();
             ctx.ulHarq->HandleNack(harqId);
             TriggerScheduler();
         }
@@ -828,7 +883,10 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
     {
-        reconcileUlGrant();
+        if (matchesActiveUlHarq())
+        {
+            reconcileUlGrant();
+        }
         return;
     }
     NbIotMacHeader hdr;
@@ -837,19 +895,35 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
     if (hdr.GetPduType() == NbIotMacPduType::MSG3_RRC_REQ)
     {
         const uint64_t imsi = hdr.GetImsi();
+        const bool isConnectedRaSr = ctx.connected && (ctx.imsi == imsi);
+
         ctx.imsi = imsi;
         ctx.ceLevel = hdr.GetCeLevel();
         ctx.connected = true;
         RefreshUeActivity(ctx);
-        ctx.reportedBsrBytes = hdr.HasBsr() ? hdr.GetBsrBytes() : 0;
-        ctx.inFlightUlGrantedBytes = 0;
-        ctx.ulGrantBytesByHarq.clear();
-        m_ulReassembly.ClearForRnti(rnti);
-        if (ctx.activeDlSdu.sdu)
+
+        if (isConnectedRaSr)
         {
-            ctx.dlSduQueue.push_front(ctx.activeDlSdu.sdu);
-            ctx.activeDlSdu = {};
+            // Connected-mode RA-SR (3GPP TS 36.321 Sec. 5.4.4/5.4.5): preserve active UL data
+            // HARQ processes, ulGrantBytesByHarq accounting, and partial SAR reassembly state.
+            if (hdr.HasBsr())
+            {
+                ctx.reportedBsrBytes = std::max(ctx.reportedBsrBytes, hdr.GetBsrBytes());
+            }
         }
+        else
+        {
+            ctx.reportedBsrBytes = hdr.HasBsr() ? hdr.GetBsrBytes() : 0;
+            ctx.inFlightUlGrantedBytes = 0;
+            ctx.ulGrantBytesByHarq.clear();
+            m_ulReassembly.ClearForRnti(rnti);
+            if (ctx.activeDlSdu.sdu)
+            {
+                ctx.dlSduQueue.push_front(ctx.activeDlSdu.sdu);
+                ctx.activeDlSdu = {};
+            }
+        }
+
         m_imsiToRnti[imsi] = rnti;
         m_completedRaCount++;
 
@@ -879,10 +953,13 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
         ScheduleDlTransmission(ctx, msg4Dci, msg4Pkt, ceCfg.npdcchRepetitions);
 
-        FlushPendingDlForImsi(imsi, ctx);
-        if (!m_ueConnectedCb.IsNull())
+        if (!isConnectedRaSr)
         {
-            m_ueConnectedCb(imsi, rnti);
+            FlushPendingDlForImsi(imsi, ctx);
+            if (!m_ueConnectedCb.IsNull())
+            {
+                m_ueConnectedCb(imsi, rnti);
+            }
         }
         TriggerScheduler();
         return;
@@ -890,30 +967,22 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (hdr.GetPduType() == NbIotMacPduType::BSR)
     {
-        if (hdr.GetBsrBytes() == 0)
+        // Standalone Short BSR MAC CE answering a scheduled DCI_N0 UL grant
+        if (matchesActiveUlHarq())
         {
-            // Padding Short BSR answering a scheduled UL grant with an empty UE buffer
             reconcileUlGrant();
-            if (ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId))
-            {
-                ctx.ulHarq->HandleAck(harqId);
-            }
-            ctx.reportedBsrBytes = 0;
+            ctx.ulHarq->HandleAck(harqId);
         }
-        else
-        {
-            ctx.reportedBsrBytes = std::max(ctx.reportedBsrBytes, hdr.GetBsrBytes());
-        }
+        ctx.reportedBsrBytes = hdr.GetBsrBytes();
         TriggerScheduler();
         return;
     }
 
-    reconcileUlGrant();
-
     if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT)
     {
-        if (ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId))
+        if (matchesActiveUlHarq())
         {
+            reconcileUlGrant();
             ctx.ulHarq->HandleAck(harqId);
         }
         if (hdr.HasBsr())
@@ -1803,6 +1872,10 @@ NbIotUeMac::OnRrcRelease()
     m_raInProgress = false;
     m_bsrPending = false;
     m_enbEstimatedBsrBytes = 0;
+    m_hasPendingDlDci = false;
+    m_nprachTxEvent.Cancel();
+    m_rarTimeoutEvent.Cancel();
+    m_crTimeoutEvent.Cancel();
     m_bsrRetryEvent.Cancel();
     m_rnti = 0;
     if (m_phy)
@@ -1851,6 +1924,7 @@ NbIotUeMac::EnqueueUlSdu(Ptr<Packet> sdu)
         m_rrc->WakeForData();
     }
 
+    const bool wasEmpty = !HasPendingUlData();
     m_ulSduQueue.push_back(sdu->Copy());
 
     if (m_connected)
@@ -1859,9 +1933,17 @@ NbIotUeMac::EnqueueUlSdu(Ptr<Packet> sdu)
         {
             m_rrc->NotifyDataActivity();
         }
-        if (!m_bsrPending)
+        if ((wasEmpty || m_enbEstimatedBsrBytes == 0) && !m_bsrPending && !m_raInProgress)
         {
             SendBsrRequest();
+        }
+        else if (!m_bsrPending && !m_raInProgress && !m_bsrRetryEvent.IsPending())
+        {
+            const Time retryDelay =
+                ComputeBsrSafetyDelay(EstimateOneWayDelay(),
+                                      GetActiveKOffsetMs(),
+                                      m_ceConfigs[static_cast<uint8_t>(m_ceLevel)]);
+            m_bsrRetryEvent = Simulator::Schedule(retryDelay, &NbIotUeMac::SendBsrRequest, this);
         }
     }
     else if (!m_raInProgress)
@@ -1900,12 +1982,12 @@ void
 NbIotUeMac::StartRandomAccess()
 {
     NS_LOG_FUNCTION(this << m_imsi);
-    if (m_raInProgress || m_connected || !m_phy)
+    if (m_raInProgress || !m_phy)
     {
         return;
     }
 
-    if (!m_hasForcedCe)
+    if (!m_hasForcedCe && !m_connected)
     {
         m_ceLevel = SelectCeLevelFromRsrp(m_phy->GetLastRsrpDbm());
     }
@@ -1915,7 +1997,14 @@ NbIotUeMac::StartRandomAccess()
     m_raAttemptsTotal = 0;
     if (m_rrc)
     {
-        m_rrc->NotifyRaStarted();
+        if (m_connected)
+        {
+            m_rrc->NotifyDataActivity();
+        }
+        else
+        {
+            m_rrc->NotifyRaStarted();
+        }
     }
 
     // Align to next NPRACH occasion
@@ -1939,7 +2028,32 @@ NbIotUeMac::TransmitNprachAttempt()
         return;
     }
 
+    if (m_connected && !HasPendingUlData())
+    {
+        m_raInProgress = false;
+        m_bsrPending = false;
+        m_nprachTxEvent.Cancel();
+        m_rarTimeoutEvent.Cancel();
+        m_crTimeoutEvent.Cancel();
+        m_bsrRetryEvent.Cancel();
+        return;
+    }
+
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
+
+    if (m_phy->IsTxBusy())
+    {
+        const uint64_t periodMs = std::max<uint32_t>(40, ceCfg.nprachPeriodicityMs);
+        const uint64_t earliestMs =
+            static_cast<uint64_t>(std::ceil(m_phy->GetEarliestUlTxTime().GetSeconds() * 1000.0));
+        const uint64_t rem = earliestMs % periodMs;
+        const uint64_t nextOccasionMs = (rem == 0) ? earliestMs : (earliestMs + (periodMs - rem));
+        const Time delay =
+            std::max(MilliSeconds(1), MilliSeconds(nextOccasionMs) - Simulator::Now());
+        m_nprachTxEvent.Cancel();
+        m_nprachTxEvent = Simulator::Schedule(delay, &NbIotUeMac::TransmitNprachAttempt, this);
+        return;
+    }
 
     // Choose preamble subcarrier index within CE pool (or fixed override for collision tests)
     if (m_fixedPreambleId >= 0)
@@ -2011,10 +2125,13 @@ NbIotUeMac::OnContentionResolutionTimeout()
     {
         return;
     }
-    m_rnti = 0;
-    if (m_phy)
+    if (!m_connected)
     {
-        m_phy->SetRnti(0);
+        m_rnti = 0;
+        if (m_phy)
+        {
+            m_phy->SetRnti(0);
+        }
     }
     ScheduleRaRetry();
 }
@@ -2022,6 +2139,13 @@ NbIotUeMac::OnContentionResolutionTimeout()
 void
 NbIotUeMac::ScheduleRaRetry()
 {
+    if (m_connected && !HasPendingUlData())
+    {
+        m_raInProgress = false;
+        m_bsrPending = false;
+        return;
+    }
+
     const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
     if (m_raAttemptsThisCe >= ceCfg.maxPreambleAttempts)
     {
@@ -2036,7 +2160,8 @@ NbIotUeMac::ScheduleRaRetry()
         {
             // Give up current RA session; will restart on next beacon/packet
             m_raInProgress = false;
-            if (m_rrc)
+            m_bsrPending = false;
+            if (!m_connected && m_rrc)
             {
                 m_rrc->NotifyRaFailed();
             }
@@ -2059,11 +2184,19 @@ NbIotUeMac::ScheduleRaRetry()
 }
 
 void
-NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t /* taCommandUs */)
+NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t taCommandUs)
 {
     NS_LOG_FUNCTION(this << m_imsi << assignedRnti);
-    if (!m_phy)
+    if (!m_raInProgress || !m_phy)
     {
+        return;
+    }
+
+    if (m_phy->IsTxBusy())
+    {
+        const Time wait =
+            std::max(MilliSeconds(1), m_phy->GetEarliestUlTxTime() - Simulator::Now());
+        Simulator::Schedule(wait, &NbIotUeMac::SendMsg3, this, assignedRnti, taCommandUs);
         return;
     }
 
@@ -2101,17 +2234,19 @@ NbIotUeMac::SendMsg3(uint16_t assignedRnti, uint32_t /* taCommandUs */)
         return;
     }
 
-    m_enbEstimatedBsrBytes =
-        (pendingBytes > 0)
-            ? NbIotMacHeader::DecodeShortBsrIndex(NbIotMacHeader::EncodeShortBsrIndex(pendingBytes))
-            : 0;
-
     const bool sent = m_phy->SendNpuschF1(msg3Dci, msg3Pkt);
     if (!sent)
     {
         OnContentionResolutionTimeout();
         return;
     }
+
+    const uint32_t reportedBsr =
+        (pendingBytes > 0)
+            ? NbIotMacHeader::DecodeShortBsrIndex(NbIotMacHeader::EncodeShortBsrIndex(pendingBytes))
+            : 0;
+    m_enbEstimatedBsrBytes =
+        m_connected ? std::max(m_enbEstimatedBsrBytes, reportedBsr) : reportedBsr;
 
     // Rel-17 NTN extended Contention Resolution timer shifted by RTT + K_offset
     const Time rtt = EstimateOneWayDelay() * 2;
@@ -2141,8 +2276,13 @@ NbIotUeMac::HandleDciRx(NbIotDci dci)
 
     if (dci.format == NbIotDciFormat::DCI_N1 || dci.format == NbIotDciFormat::DCI_N2)
     {
-        m_lastDlDci = dci;
-        m_hasPendingDlDci = true;
+        const bool forThisUe = (dci.rnti == 0) || (m_rnti != 0 && dci.rnti == m_rnti) ||
+                               (m_raInProgress && (dci.isRar || dci.isMsg4));
+        if (forThisUe)
+        {
+            m_lastDlDci = dci;
+            m_hasPendingDlDci = true;
+        }
         return;
     }
 
@@ -2381,7 +2521,9 @@ NbIotUeMac::ExecuteUlGrant(NbIotDci dci)
     else if (armBsrSafetyTimer && !m_bsrPending)
     {
         const Time retryDelay =
-            EstimateOneWayDelay() * 2 + MilliSeconds(GetActiveKOffsetMs() + 300);
+            ComputeBsrSafetyDelay(EstimateOneWayDelay(),
+                                  GetActiveKOffsetMs(),
+                                  m_ceConfigs[static_cast<uint8_t>(m_ceLevel)]);
         m_bsrRetryEvent.Cancel();
         m_bsrRetryEvent = Simulator::Schedule(retryDelay, &NbIotUeMac::SendBsrRequest, this);
     }
@@ -2415,6 +2557,7 @@ NbIotUeMac::SendHarqAck(uint8_t harqId,
 void
 NbIotUeMac::SendBsrRequest()
 {
+    NS_LOG_FUNCTION(this << m_imsi);
     if (!m_connected || !m_phy)
     {
         return;
@@ -2424,58 +2567,19 @@ NbIotUeMac::SendBsrRequest()
     if (pendingBytes == 0)
     {
         m_bsrPending = false;
-        return;
-    }
-
-    const Time earliest = m_phy->GetEarliestUlTxTime();
-    if (earliest > Simulator::Now())
-    {
         m_bsrRetryEvent.Cancel();
-        m_bsrRetryEvent = Simulator::Schedule(earliest - Simulator::Now() + MilliSeconds(1),
-                                              &NbIotUeMac::SendBsrRequest,
-                                              this);
         return;
     }
 
-    const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
-    NbIotMacHeader bsrHdr;
-    bsrHdr.SetPduType(NbIotMacPduType::BSR);
-    bsrHdr.SetRnti(m_rnti);
-    bsrHdr.SetImsi(m_imsi);
-    bsrHdr.SetCeLevel(m_ceLevel);
-    bsrHdr.SetBsrBytes(pendingBytes);
-
-    Ptr<Packet> bsrPkt = Create<Packet>(0);
-    bsrPkt->AddHeader(bsrHdr);
-
-    NbIotDci bsrDci;
-    bsrDci.format = NbIotDciFormat::DCI_N0;
-    bsrDci.rnti = m_rnti;
-    bsrDci.mcs = std::min<uint8_t>(ceCfg.defaultUlMcs, 4);
-    bsrDci.resourceIndex = SelectMinUlRuIndex(bsrDci.mcs, bsrPkt->GetSize());
-    bsrDci.numTones = ceCfg.defaultUlTones;
-    bsrDci.scs = ceCfg.ulScs;
-    bsrDci.repetitions = ceCfg.npuschRepetitions;
-    bsrDci.tbsBits = NbIotSpec::GetUlTbsBits(bsrDci.mcs, bsrDci.resourceIndex);
-
-    NS_ASSERT_MSG(bsrPkt->GetSize() * 8 <= bsrDci.tbsBits,
-                  "Standalone BSR MAC PDU (" << bsrPkt->GetSize() << " B) exceeds TB budget ("
-                                             << bsrDci.tbsBits << " bits)");
-    if (bsrPkt->GetSize() * 8 > bsrDci.tbsBits)
-    {
-        return;
-    }
-
-    m_enbEstimatedBsrBytes =
-        NbIotMacHeader::DecodeShortBsrIndex(NbIotMacHeader::EncodeShortBsrIndex(pendingBytes));
+    // Per 3GPP TS 36.321 Sec. 5.4.4 and 5.4.5, NB-IoT has no PUCCH/dedicated SR resource.
+    // Initiate Random Access Scheduling Request (RA-SR) over NPRACH so BSR is carried only
+    // in RAR-granted Msg3 (never as an ungranted NPUSCH_F1 burst).
     m_bsrPending = true;
-    m_phy->SendNpuschF1(bsrDci, bsrPkt);
-
-    // Safety retry if BSR burst was lost in deep fade
-    const Time retryDelay =
-        EstimateOneWayDelay() * 2 + MilliSeconds(GetActiveKOffsetMs() + 300);
     m_bsrRetryEvent.Cancel();
-    m_bsrRetryEvent = Simulator::Schedule(retryDelay, &NbIotUeMac::SendBsrRequest, this);
+    if (!m_raInProgress)
+    {
+        StartRandomAccess();
+    }
 }
 
 void
@@ -2487,11 +2591,26 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
 {
     NS_LOG_FUNCTION(this << m_imsi << static_cast<int>(harqId) << success << sinrDb);
 
-    // Determine whether DL HARQ-ACK (NPUSCH Format 2) is required
-    const bool needHarqAck = m_connected && m_hasPendingDlDci && !m_lastDlDci.harqFeedbackDisabled &&
-                             !m_lastDlDci.isRar && !m_lastDlDci.isMsg4 &&
-                             m_lastDlDci.format == NbIotDciFormat::DCI_N1 &&
-                             m_lastDlDci.rnti == m_rnti;
+    const bool hadPendingDlDci = m_hasPendingDlDci;
+    const NbIotDci pendingDlDci = m_lastDlDci;
+    m_hasPendingDlDci = false;
+
+    bool hasHdr = false;
+    NbIotMacHeader hdr;
+    if (success && packet && packet->GetSize() >= NbIotMacHeader::GetMinSerializedSize())
+    {
+        packet->RemoveHeader(hdr);
+        hasHdr = true;
+    }
+
+    // Determine whether DL HARQ-ACK (NPUSCH Format 2) is required: only for unicast DL-SCH
+    // data TBs (never for RAR, Msg4, Paging, or broadcast).
+    const bool isControlPdu = hasHdr && (hdr.GetPduType() != NbIotMacPduType::DATA_SEGMENT);
+    const bool needHarqAck = m_connected && hadPendingDlDci && !isControlPdu &&
+                             !pendingDlDci.harqFeedbackDisabled && !pendingDlDci.isRar &&
+                             !pendingDlDci.isMsg4 &&
+                             pendingDlDci.format == NbIotDciFormat::DCI_N1 &&
+                             pendingDlDci.rnti == m_rnti && pendingDlDci.harqProcessId == harqId;
 
     if (needHarqAck && m_phy)
     {
@@ -2500,7 +2619,7 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
         const uint8_t ackTone =
             (ceCfg.ulScs == NbIotSubcarrierSpacing::SCS_3_75_KHZ) ? 47 : 11;
         const Time targetAck =
-            Simulator::Now() + MilliSeconds(std::max<uint32_t>(12, m_lastDlDci.harqAckDelayMs));
+            Simulator::Now() + MilliSeconds(std::max<uint32_t>(12, pendingDlDci.harqAckDelayMs));
         const Time actualAck = std::max(targetAck, m_phy->GetEarliestUlTxTime());
         Simulator::Schedule(std::max(Seconds(0), actualAck - Simulator::Now()),
                             &NbIotUeMac::SendHarqAck,
@@ -2512,17 +2631,10 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
                             ackTone);
     }
 
-    if (!success || !packet)
+    if (!success || !hasHdr)
     {
         return;
     }
-
-    if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
-    {
-        return;
-    }
-    NbIotMacHeader hdr;
-    packet->RemoveHeader(hdr);
 
     if (hdr.GetPduType() == NbIotMacPduType::PAGING)
     {
@@ -2535,13 +2647,18 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
 
     if (hdr.GetPduType() == NbIotMacPduType::RAR)
     {
-        if (m_raInProgress && hdr.GetPreambleId() == m_pendingPreambleId)
+        if (m_raInProgress && hdr.GetPreambleId() == m_pendingPreambleId &&
+            (!m_connected || hdr.GetAssignedRnti() == m_rnti))
         {
             m_rarTimeoutEvent.Cancel();
-            m_rnti = hdr.GetAssignedRnti();
-            if (m_phy)
+            const uint16_t msg3Rnti = m_connected ? m_rnti : hdr.GetAssignedRnti();
+            if (!m_connected)
             {
-                m_phy->SetRnti(m_rnti);
+                m_rnti = msg3Rnti;
+                if (m_phy)
+                {
+                    m_phy->SetRnti(m_rnti);
+                }
             }
             // Schedule Msg3 after k2 (8 ms) respecting HD-FDD
             const Time msg3Time =
@@ -2549,7 +2666,7 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
             Simulator::Schedule(std::max(Seconds(0), msg3Time - Simulator::Now()),
                                 &NbIotUeMac::SendMsg3,
                                 this,
-                                m_rnti,
+                                msg3Rnti,
                                 hdr.GetTaCommandUs());
         }
         return;
@@ -2559,6 +2676,7 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
     {
         if (m_raInProgress && hdr.GetImsi() == m_imsi)
         {
+            const bool wasConnected = m_connected;
             m_crTimeoutEvent.Cancel();
             m_raInProgress = false;
             m_connected = true;
@@ -2570,12 +2688,38 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
             m_raSuccessCount++;
             if (m_rrc)
             {
-                m_rrc->NotifyConnected(m_rnti);
+                if (wasConnected)
+                {
+                    m_rrc->NotifyDataActivity();
+                }
+                else
+                {
+                    m_rrc->NotifyConnected(m_rnti);
+                }
             }
             m_raSuccessTrace(m_imsi, m_rnti, m_ceLevel, m_raAttemptsTotal);
-            if (GetPendingUlPayloadBytes() > m_enbEstimatedBsrBytes && !m_bsrPending)
+
+            const uint32_t pendingBytes = GetPendingUlPayloadBytes();
+            if (pendingBytes > 0)
             {
-                SendBsrRequest();
+                if (m_enbEstimatedBsrBytes == 0 && !m_bsrPending)
+                {
+                    SendBsrRequest();
+                }
+                else if (!m_bsrRetryEvent.IsPending())
+                {
+                    const Time retryDelay =
+                        ComputeBsrSafetyDelay(EstimateOneWayDelay(),
+                                              GetActiveKOffsetMs(),
+                                              m_ceConfigs[static_cast<uint8_t>(m_ceLevel)]);
+                    m_bsrRetryEvent =
+                        Simulator::Schedule(retryDelay, &NbIotUeMac::SendBsrRequest, this);
+                }
+            }
+            else
+            {
+                m_bsrPending = false;
+                m_bsrRetryEvent.Cancel();
             }
         }
         return;

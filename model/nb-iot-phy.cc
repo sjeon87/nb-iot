@@ -792,8 +792,13 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
         NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
     const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
 
+    // Only scheduled UL-SCH data/granted-BSR bursts participate in UL data HARQ Chase combining;
+    // Msg3 is scheduled by RAR outside data UL HARQ processes (3GPP TS 36.321 Sec. 5.1.4/5.4.2).
+    const bool isUlDataHarq =
+        (p->channelType == NbIotChannelType::NPUSCH_F1) && !p->dci.isMsg3 && (p->rnti != 0);
+
     double priorSinrLin = 0.0;
-    if (p->channelType == NbIotChannelType::NPUSCH_F1 && !m_getUlHarqSinrCb.IsNull())
+    if (isUlDataHarq && !m_getUlHarqSinrCb.IsNull())
     {
         priorSinrLin = m_getUlHarqSinrCb(p->rnti, p->harqProcessId, p->ndi);
     }
@@ -812,7 +817,7 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
     const bool success = m_errorModel->IsDecodingSuccessful(bler);
     const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
 
-    if (p->channelType == NbIotChannelType::NPUSCH_F1 && !m_updateUlHarqSinrCb.IsNull())
+    if (isUlDataHarq && !m_updateUlHarqSinrCb.IsNull())
     {
         m_updateUlHarqSinrCb(p->rnti, p->harqProcessId, p->ndi, combinedSinrLin, success);
     }
@@ -852,7 +857,9 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
     }
     else if (p->channelType == NbIotChannelType::NPUSCH_F1)
     {
-        if (!m_npuschF1RxCb.IsNull())
+        // A failed Msg3 is not part of a data UL HARQ process and must not be delivered as a
+        // data HARQ NACK; the UE recovers via its Contention Resolution timer.
+        if (!m_npuschF1RxCb.IsNull() && (!p->dci.isMsg3 || success))
         {
             Ptr<Packet> pkt = (success && p->packet) ? p->packet->Copy() : nullptr;
             if (feederDelay > Seconds(0))
@@ -1439,8 +1446,16 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
+    // Only unicast DL-SCH data TBs addressed to this UE's C-RNTI participate in DL HARQ
+    // Chase combining; RAR, Msg4, Paging (DCI_N2), and broadcast bursts must not pollute
+    // data HARQ soft buffers (3GPP TS 36.321 Sec. 5.3.1).
+    const bool isDlDataHarq = (p->channelType == NbIotChannelType::NPDSCH) &&
+                              (p->dci.format == NbIotDciFormat::DCI_N1) && !p->dci.isRar &&
+                              !p->dci.isMsg4 && (p->rnti != 0) && (m_rnti != 0) &&
+                              (p->rnti == m_rnti);
+
     double priorSinrLin = 0.0;
-    if (p->channelType == NbIotChannelType::NPDSCH && !m_getDlHarqSinrCb.IsNull())
+    if (isDlDataHarq && !m_getDlHarqSinrCb.IsNull())
     {
         priorSinrLin = m_getDlHarqSinrCb(p->harqProcessId, p->ndi);
     }
@@ -1460,7 +1475,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
     const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
     m_lastSinrDb = combinedSinrDb;
 
-    if (p->channelType == NbIotChannelType::NPDSCH && !m_updateDlHarqSinrCb.IsNull())
+    if (isDlDataHarq && !m_updateDlHarqSinrCb.IsNull())
     {
         m_updateDlHarqSinrCb(p->harqProcessId, p->ndi, combinedSinrLin, success);
     }
@@ -1476,7 +1491,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
     }
     else if (p->channelType == NbIotChannelType::NPDSCH)
     {
-        if (!m_npdschRxCb.IsNull())
+        if (!m_npdschRxCb.IsNull() && (isDlDataHarq || success))
         {
             Ptr<Packet> pkt = (success && p->packet) ? p->packet->Copy() : nullptr;
             m_npdschRxCb(p->harqProcessId, p->ndi, pkt, success, combinedSinrDb);
