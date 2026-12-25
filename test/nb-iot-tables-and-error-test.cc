@@ -2168,8 +2168,10 @@ class NbIotNrsrpAndNpbchErrorModelTestCase : public TestCase
         if (!beaconObs.events.empty())
         {
             NS_TEST_EXPECT_MSG_EQ(beaconObs.events[0].sib31.valid,
-                                  true,
-                                  "Decoded BeaconRxCallback payload must carry valid SIB31-NB");
+                                  false,
+                                  "Per 3GPP TS 36.211 Sec. 10.2.4 / TS 36.331, NPBCH "
+                                  "BeaconRxCallback carries MIB-NB/NRSRP only; SIB31-NB is "
+                                  "delivered on NPDSCH");
             NS_TEST_EXPECT_MSG_EQ_TOL(beaconObs.events[0].rsrpDbm,
                                       strongRxDbm - reOffsetDb,
                                       0.02,
