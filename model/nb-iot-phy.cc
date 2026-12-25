@@ -1402,16 +1402,16 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
-    // Compute NTN DL visibility, residual CFO, and beam rolloff
+    // Compute NTN DL visibility, closed-loop AFC residual CFO, and beam rolloff.
+    // Per 3GPP TR 36.763 Sec. 6.2.1, DL reception relies on NPSS/NSSS/NRS closed-loop AFC
+    // rather than UL GNSS open-loop pre-compensation or cached SIB31-NB ephemeris.
     double residualCfoHz = 0.0;
+    double residualTimingErrorUs = 0.0;
     double beamRolloffDb = 0.0;
     if (m_ntnModel && m_ntnModel->IsNtnEnabled() && m_mobility)
     {
-        m_lastNtnMetrics = m_ntnModel->ComputeLinkMetrics(m_mobility,
-                                                          m_cachedSib31.valid ? &m_cachedSib31
-                                                                              : nullptr,
-                                                          false,
-                                                          m_dlCenterFreqHz);
+        m_lastNtnMetrics =
+            m_ntnModel->ComputeLinkMetrics(m_mobility, nullptr, false, m_dlCenterFreqHz);
         m_ntnVisible = m_lastNtnMetrics.visible;
         if (!m_ntnVisible)
         {
@@ -1422,6 +1422,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
             return;
         }
         residualCfoHz = m_lastNtnMetrics.residualCfoHz;
+        residualTimingErrorUs = m_lastNtnMetrics.residualTimingErrorUs;
         beamRolloffDb = m_ntnModel->ComputeBeamRolloffDb(m_mobility);
     }
 
@@ -1443,7 +1444,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
                                                   p->repetitions,
                                                   p->scs,
                                                   residualCfoHz,
-                                                  0.0,
+                                                  residualTimingErrorUs,
                                                   NbIotNprachFormat::NPRACH_FORMAT_0,
                                                   0.0,
                                                   &combinedSinrLin);
@@ -1511,7 +1512,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
                                                               p->repetitions,
                                                               p->scs,
                                                               residualCfoHz,
-                                                              0.0,
+                                                              residualTimingErrorUs,
                                                               NbIotNprachFormat::NPRACH_FORMAT_0,
                                                               priorSinrLin,
                                                               &combinedSinrLin);

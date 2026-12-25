@@ -28,8 +28,9 @@ namespace ns3
  * - Service link and Feeder link slant range, propagation delay, RTT, and elevation angle
  * - Minimum elevation angle visibility enforcement (service and feeder links)
  * - SIB31-NB satellite ephemeris generation (ECEF pos/vel/accel) and common TA + drift parameters
- * - UE GNSS-based open-loop Timing Advance (N_TA_common + N_TA_UE) and residual timing error
- * - Open-loop Doppler pre-compensation and residual CFO (GNSS error, stale ephemeris, oscillator)
+ * - UE GNSS-based open-loop UL Timing Advance (N_TA_common + N_TA_UE) and residual timing error
+ * - UL open-loop Doppler pre-compensation (GNSS error, stale ephemeris, oscillator) and
+ *   DL closed-loop NPSS/NSSS/NRS AFC tracking residual per 3GPP TR 36.763 Sec. 6.2.1
  * - Cell-specific K_offset and K_mac calculation for scheduling and extended RA/HARQ windows
  * - Optional off-boresight satellite beam rolloff gain model
  */
@@ -204,12 +205,14 @@ class NbIotNtnModel : public Object
     /**
      * @brief Compute instantaneous NTN link metrics for a given UE.
      *
-     * Evaluates service/feeder elevation angles, slant ranges, delays, RTT, true Doppler,
-     * UE open-loop TA and Doppler estimates from SIB31 ephemeris (or fresh ephemeris if null),
-     * and resulting residual timing error and residual CFO.
+     * Evaluates service/feeder elevation angles, slant ranges, delays, RTT, and true Doppler.
+     * Per 3GPP TR 36.763 Sec. 6.2.1, UL evaluates UE GNSS + SIB31-NB open-loop TA and Doppler
+     * pre-compensation (gated by GnssPreCompensationEnabled), whereas DL models closed-loop
+     * NPSS/NSSS/NRS AFC and timing tracking independent of UL GNSS pre-compensation or cached
+     * SIB31-NB ephemeris.
      *
      * @param ueMob UE mobility model.
-     * @param ueCachedSib31 Optional SIB31 cached at the UE (models ephemeris aging/drift).
+     * @param ueCachedSib31 Optional SIB31 cached at the UE (used on UL to model ephemeris aging).
      * @param isUplink True for UL direction (UE -> Sat), false for DL (Sat -> UE).
      * @param carrierFreqHz Override carrier frequency in Hz (0 uses model default).
      * @return Complete NbIotNtnLinkMetrics snapshot.
@@ -265,15 +268,37 @@ class NbIotNtnModel : public Object
      */
     static Vector ComputeOrbitalAccel(const Vector& posEcef);
 
+    /**
+     * @brief Compute instantaneous radial Doppler drift rate (Hz/s) between transmitter and
+     * receiver.
+     *
+     * @param txPos Tx ECEF position (m).
+     * @param txVel Tx ECEF velocity (m/s).
+     * @param txAccel Tx ECEF acceleration (m/s^2).
+     * @param rxPos Rx ECEF position (m).
+     * @param rxVel Rx ECEF velocity (m/s).
+     * @param rxAccel Rx ECEF acceleration (m/s^2).
+     * @param carrierFreqHz Carrier frequency (Hz).
+     * @return Doppler shift rate d(f_d)/dt in Hz/s.
+     */
+    static double ComputeDopplerRateHzPerS(const Vector& txPos,
+                                           const Vector& txVel,
+                                           const Vector& txAccel,
+                                           const Vector& rxPos,
+                                           const Vector& rxVel,
+                                           const Vector& rxAccel,
+                                           double carrierFreqHz);
+
     NbIotNtnPayloadMode m_payloadMode;       ///< Terrestrial / Transparent / Regenerative
     NbIotNtnOrbitType m_orbitType;           ///< None / LEO / MEO / GEO
     Ptr<MobilityModel> m_satelliteMobility;  ///< Satellite mobility model
     Ptr<MobilityModel> m_gatewayMobility;    ///< Ground gateway mobility (Transparent mode)
     double m_carrierFrequencyHz;             ///< Nominal carrier frequency (Hz)
     double m_minElevationDeg;                ///< Minimum elevation angle for visibility (deg)
-    bool m_gnssPreCompEnabled;               ///< Enable UE GNSS open-loop TA & Doppler pre-comp
+    bool m_gnssPreCompEnabled;               ///< Enable UE GNSS open-loop UL TA & Doppler pre-comp
     double m_gnssPositionErrorStdM;          ///< UE GNSS positioning error std-dev (m)
     double m_oscillatorDriftPpm;             ///< UE local oscillator residual drift (ppm)
+    Time m_dlAfcTrackingPeriod;              ///< DL closed-loop AFC update interval (NPSS/NSSS/NRS)
     bool m_feederDopplerPreCompEnabled;      ///< Gateway pre-compensates feeder Doppler
     Time m_ulSyncValidityDuration;           ///< Rel-17 ul-SyncValidityDuration
     uint32_t m_kOffsetMarginMs;              ///< Extra safety margin on K_offset (ms)

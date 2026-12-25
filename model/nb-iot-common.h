@@ -258,11 +258,11 @@ struct NbIotNtnLinkMetrics
     Time totalRtt{Seconds(0)};           ///< Total round-trip propagation delay
     double serviceDopplerHz{0.0};        ///< Uncompensated service link Doppler shift (Hz)
     double feederDopplerHz{0.0};         ///< Feeder link Doppler shift (Hz)
-    double preCompensatedDopplerHz{0.0}; ///< UE/network pre-compensated Doppler shift (Hz)
-    double residualCfoHz{0.0};           ///< Residual frequency offset after pre-comp (Hz)
-    double trueTaMs{0.0};                ///< True required Timing Advance (ms)
-    double estimatedTaMs{0.0};           ///< UE GNSS+ephemeris estimated TA (ms)
-    double residualTimingErrorUs{0.0};   ///< Residual TA error |true - est| (us)
+    double preCompensatedDopplerHz{0.0}; ///< Compensated Doppler (UL open-loop or DL AFC, Hz)
+    double residualCfoHz{0.0};           ///< Residual CFO after UL pre-comp or DL AFC (Hz)
+    double trueTaMs{0.0};                ///< True required UL Timing Advance (ms)
+    double estimatedTaMs{0.0};           ///< UE GNSS+ephemeris estimated UL TA (ms; 0 on DL)
+    double residualTimingErrorUs{0.0};   ///< Residual UL TA error |true - est| (us; 0 on DL)
     bool visible{true};                  ///< True if service & feeder links >= min elevation
 };
 

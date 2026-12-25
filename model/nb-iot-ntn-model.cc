@@ -77,7 +77,7 @@ NbIotNtnModel::GetTypeId()
                           MakeDoubleAccessor(&NbIotNtnModel::m_minElevationDeg),
                           MakeDoubleChecker<double>(0.0, 89.0))
             .AddAttribute("GnssPreCompensationEnabled",
-                          "Enable Rel-17 UE GNSS open-loop TA and Doppler pre-compensation.",
+                          "Enable Rel-17 UE GNSS open-loop UL TA and Doppler pre-compensation.",
                           BooleanValue(true),
                           MakeBooleanAccessor(&NbIotNtnModel::m_gnssPreCompEnabled),
                           MakeBooleanChecker())
@@ -92,6 +92,12 @@ NbIotNtnModel::GetTypeId()
                           DoubleValue(0.05),
                           MakeDoubleAccessor(&NbIotNtnModel::m_oscillatorDriftPpm),
                           MakeDoubleChecker<double>(0.0, 100.0))
+            .AddAttribute("DlAfcTrackingPeriod",
+                          "Effective closed-loop DL AFC tracking interval for NPSS/NSSS/NRS "
+                          "Doppler-rate lag (3GPP TR 36.763 Sec. 6.2.1).",
+                          TimeValue(MilliSeconds(20)),
+                          MakeTimeAccessor(&NbIotNtnModel::m_dlAfcTrackingPeriod),
+                          MakeTimeChecker(Seconds(0.0)))
             .AddAttribute("FeederDopplerPreCompEnabled",
                           "If true, NTN gateway pre-compensates feeder link Doppler shift.",
                           BooleanValue(true),
@@ -136,6 +142,7 @@ NbIotNtnModel::NbIotNtnModel()
       m_gnssPreCompEnabled(true),
       m_gnssPositionErrorStdM(10.0),
       m_oscillatorDriftPpm(0.05),
+      m_dlAfcTrackingPeriod(MilliSeconds(20)),
       m_feederDopplerPreCompEnabled(true),
       m_ulSyncValidityDuration(Seconds(10.0)),
       m_kOffsetMarginMs(4),
@@ -351,6 +358,28 @@ NbIotNtnModel::ComputeDopplerHz(const Vector& txPos,
     return -(rangeRate / NB_IOT_SPEED_OF_LIGHT) * carrierFreqHz;
 }
 
+double
+NbIotNtnModel::ComputeDopplerRateHzPerS(const Vector& txPos,
+                                        const Vector& txVel,
+                                        const Vector& txAccel,
+                                        const Vector& rxPos,
+                                        const Vector& rxVel,
+                                        const Vector& rxAccel,
+                                        double carrierFreqHz)
+{
+    const Vector los = rxPos - txPos;
+    const double dist = los.GetLength();
+    if (dist < 1e-6)
+    {
+        return 0.0;
+    }
+    const Vector relVel = rxVel - txVel;
+    const Vector relAccel = rxAccel - txAccel;
+    const double rangeRate = (los * relVel) / dist;
+    const double rangeAccel = ((relVel * relVel) + (los * relAccel) - rangeRate * rangeRate) / dist;
+    return -(rangeAccel / NB_IOT_SPEED_OF_LIGHT) * carrierFreqHz;
+}
+
 Time
 NbIotNtnModel::ComputeFeederOneWayDelay() const
 {
@@ -509,15 +538,6 @@ NbIotNtnModel::ComputeLinkMetrics(Ptr<const MobilityModel> ueMob,
                                   : ComputeDopplerHz(satPos, satVel, uePos, ueVel, freqHz);
     m.trueTaMs = m.totalRtt.GetSeconds() * 1000.0;
 
-    // Sample UE GNSS 3D position estimation error and oscillator frequency drift
-    Vector gnssPosErr(0.0, 0.0, 0.0);
-    if (m_gnssPositionErrorStdM > 0.0)
-    {
-        const double axisStd = m_gnssPositionErrorStdM / std::sqrt(3.0);
-        gnssPosErr.x = m_normalRng->GetValue() * axisStd;
-        gnssPosErr.y = m_normalRng->GetValue() * axisStd;
-        gnssPosErr.z = m_normalRng->GetValue() * axisStd;
-    }
     const double oscResidualHz =
         (m_oscillatorDriftPpm > 0.0)
             ? (m_normalRng->GetValue() * (m_oscillatorDriftPpm * 1e-6 * freqHz))
@@ -525,14 +545,47 @@ NbIotNtnModel::ComputeLinkMetrics(Ptr<const MobilityModel> ueMob,
 
     const double feederResidualHz = m_feederDopplerPreCompEnabled ? 0.0 : m.feederDopplerHz;
 
+    if (!isUplink)
+    {
+        // 3GPP TR 36.763 Sec. 6.2.1: DL synchronization uses closed-loop AFC and timing tracking
+        // on NPSS/NSSS/NRS. UL GNSS open-loop pre-compensation and SIB31-NB ephemeris do not
+        // govern DL reception.
+        const Vector satAccel = (m_orbitType == NbIotNtnOrbitType::GEO || satVel.GetLength() < 1e-3)
+                                    ? Vector(0.0, 0.0, 0.0)
+                                    : ComputeOrbitalAccel(satPos);
+        const double dopplerRateHzPerS = ComputeDopplerRateHzPerS(satPos,
+                                                                  satVel,
+                                                                  satAccel,
+                                                                  uePos,
+                                                                  ueVel,
+                                                                  Vector(0.0, 0.0, 0.0),
+                                                                  freqHz);
+        const double afcLagHz = dopplerRateHzPerS * m_dlAfcTrackingPeriod.GetSeconds();
+        m.preCompensatedDopplerHz = m.serviceDopplerHz - afcLagHz;
+        m.residualCfoHz = afcLagHz + feederResidualHz + oscResidualHz;
+        m.estimatedTaMs = 0.0;
+        m.residualTimingErrorUs = 0.0;
+        return m;
+    }
+
     if (!m_gnssPreCompEnabled)
     {
-        // No open-loop pre-compensation: full service Doppler and full TA error remain
+        // UL without GNSS open-loop pre-compensation: full service Doppler and full TA error remain
         m.preCompensatedDopplerHz = 0.0;
         m.residualCfoHz = m.serviceDopplerHz + feederResidualHz + oscResidualHz;
         m.estimatedTaMs = 0.0;
         m.residualTimingErrorUs = m.trueTaMs * 1000.0;
         return m;
+    }
+
+    // Sample UE GNSS 3D position estimation error for UL open-loop pre-compensation
+    Vector gnssPosErr(0.0, 0.0, 0.0);
+    if (m_gnssPositionErrorStdM > 0.0)
+    {
+        const double axisStd = m_gnssPositionErrorStdM / std::sqrt(3.0);
+        gnssPosErr.x = m_normalRng->GetValue() * axisStd;
+        gnssPosErr.y = m_normalRng->GetValue() * axisStd;
+        gnssPosErr.z = m_normalRng->GetValue() * axisStd;
     }
 
     // Use UE's cached SIB31 ephemeris if provided; otherwise generate current SIB31
@@ -545,7 +598,7 @@ NbIotNtnModel::ComputeLinkMetrics(Ptr<const MobilityModel> ueMob,
     Vector estSatVel = sib.satVelocityEcef + sib.satAccelEcef * dtS;
     Vector estUePos = uePos + gnssPosErr;
 
-    // Rel-17 open-loop TA = N_TA_common(t) + N_TA_UE(t)
+    // Rel-17 open-loop UL TA = N_TA_common(t) + N_TA_UE(t)
     const double estCommonTaMs =
         sib.commonTaMs + sib.commonTaDriftMsPerS * dtS + 0.5 * sib.commonTaDriftRateMsPerS2 * dtS * dtS;
     const double estServiceRangeM = (estSatPos - estUePos).GetLength();
@@ -553,10 +606,8 @@ NbIotNtnModel::ComputeLinkMetrics(Ptr<const MobilityModel> ueMob,
     m.estimatedTaMs = std::max(0.0, estCommonTaMs + estUeTaMs);
     m.residualTimingErrorUs = std::abs(m.trueTaMs - m.estimatedTaMs) * 1000.0;
 
-    // Rel-17 open-loop Doppler pre-compensation
-    m.preCompensatedDopplerHz = isUplink
-                                    ? ComputeDopplerHz(estUePos, ueVel, estSatPos, estSatVel, freqHz)
-                                    : ComputeDopplerHz(estSatPos, estSatVel, estUePos, ueVel, freqHz);
+    // Rel-17 open-loop UL Doppler pre-compensation
+    m.preCompensatedDopplerHz = ComputeDopplerHz(estUePos, ueVel, estSatPos, estSatVel, freqHz);
     m.residualCfoHz = (m.serviceDopplerHz - m.preCompensatedDopplerHz) + feederResidualHz +
                       oscResidualHz;
 
