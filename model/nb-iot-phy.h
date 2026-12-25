@@ -115,7 +115,7 @@ class NbIotPhy : public SpectrumPhy
      * @brief Set serving cell ID.
      * @param cellId Cell identifier.
      */
-    void SetCellId(uint16_t cellId);
+    virtual void SetCellId(uint16_t cellId);
 
     /**
      * @brief Get serving cell ID.
@@ -225,6 +225,7 @@ class NbIotPhy : public SpectrumPhy
         Time startTime{Seconds(0)};                   ///< Arrival start time
         Time endTime{Seconds(0)};                     ///< Arrival end time
         bool collided{false};                         ///< True if NPRACH preamble collided
+        bool dlDciAuthorized{false};                  ///< True if non-SI NPDSCH matched DL DCI
         double peakInterferenceWatts{0.0};            ///< Peak overlapping interference (W)
         EventId endEvent{};                           ///< Scheduled EndRx event
     };
@@ -582,6 +583,8 @@ class NbIotUePhy : public NbIotPhy
 
     void StartRx(Ptr<SpectrumSignalParameters> params) override;
 
+    void SetCellId(uint16_t cellId) override;
+
     void SetDlCenterFrequencyHz(double freqHz) override;
 
     /**
@@ -762,19 +765,21 @@ class NbIotUePhy : public NbIotPhy
      */
     struct PendingDlDci
     {
-        NbIotDci dci{};              ///< Decoded DCI_N1 or DCI_N2 assignment
-        Time dciEndTime{Seconds(0)}; ///< End time of NPDCCH reception at UE PHY
-        Time expiresAt{Seconds(0)};  ///< Latest valid NPDSCH start time for this DCI
+        uint16_t cellId{0};             ///< Cell ID on which this DL DCI was decoded
+        NbIotDci dci{};                 ///< Decoded DCI_N1 or DCI_N2 assignment
+        Time earliestStart{Seconds(0)}; ///< Earliest valid NPDSCH start time (dciEnd + k0)
+        Time expiresAt{Seconds(0)};     ///< Latest valid NPDSCH start time for this DCI
     };
 
     /**
      * @brief Record a successfully decoded DL scheduling DCI (DCI_N1 or DCI_N2) for one-shot
      * NPDSCH gating.
      *
+     * @param cellId Cell ID of the decoded NPDCCH burst.
      * @param dci Decoded downlink DCI.
      * @param dciEndTime Reception end timestamp of the NPDCCH burst.
      */
-    void RecordPendingDlDci(const NbIotDci& dci, Time dciEndTime);
+    void RecordPendingDlDci(uint16_t cellId, const NbIotDci& dci, Time dciEndTime);
 
     /**
      * @brief Check whether a pending decoded DL DCI matches an incoming NPDSCH burst.
@@ -787,16 +792,6 @@ class NbIotUePhy : public NbIotPhy
     static bool MatchesPendingDlDci(const PendingDlDci& entry,
                                     const NbIotSpectrumSignalParameters& params,
                                     Time rxStartTime);
-
-    /**
-     * @brief Check whether any non-expired pending DL DCI authorizes an incoming NPDSCH burst.
-     *
-     * @param params Incoming NPDSCH signal parameters.
-     * @param rxStartTime Arrival start timestamp of the NPDSCH burst.
-     * @return True if a matching pending DL DCI is present.
-     */
-    bool HasMatchingPendingDlDci(const NbIotSpectrumSignalParameters& params,
-                                 Time rxStartTime) const;
 
     /**
      * @brief Match and consume one-shot the pending DL DCI authorizing an incoming NPDSCH burst.

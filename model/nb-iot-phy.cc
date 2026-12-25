@@ -1273,6 +1273,29 @@ NbIotUePhy::~NbIotUePhy()
 }
 
 void
+NbIotUePhy::SetCellId(uint16_t cellId)
+{
+    if (cellId != m_cellId)
+    {
+        if (m_cellId != 0)
+        {
+            m_pendingDlDcis.clear();
+        }
+        else if (cellId != 0)
+        {
+            m_pendingDlDcis.erase(std::remove_if(m_pendingDlDcis.begin(),
+                                                 m_pendingDlDcis.end(),
+                                                 [cellId](const PendingDlDci& entry) {
+                                                     return entry.cellId != 0 &&
+                                                            entry.cellId != cellId;
+                                                 }),
+                                  m_pendingDlDcis.end());
+        }
+    }
+    NbIotPhy::SetCellId(cellId);
+}
+
+void
 NbIotUePhy::SetDlCenterFrequencyHz(double freqHz)
 {
     NbIotPhy::SetDlCenterFrequencyHz(freqHz);
@@ -1384,7 +1407,7 @@ NbIotUePhy::PruneExpiredPendingDlDcis(Time now)
 }
 
 void
-NbIotUePhy::RecordPendingDlDci(const NbIotDci& dci, Time dciEndTime)
+NbIotUePhy::RecordPendingDlDci(uint16_t cellId, const NbIotDci& dci, Time dciEndTime)
 {
     if (dci.format != NbIotDciFormat::DCI_N1 && dci.format != NbIotDciFormat::DCI_N2)
     {
@@ -1398,8 +1421,8 @@ NbIotUePhy::RecordPendingDlDci(const NbIotDci& dci, Time dciEndTime)
     m_pendingDlDcis.erase(
         std::remove_if(m_pendingDlDcis.begin(),
                        m_pendingDlDcis.end(),
-                       [&dci](const PendingDlDci& existing) {
-                           if (existing.dci.format != dci.format ||
+                       [cellId, &dci](const PendingDlDci& existing) {
+                           if (existing.cellId != cellId || existing.dci.format != dci.format ||
                                existing.dci.isRar != dci.isRar ||
                                existing.dci.isMsg4 != dci.isMsg4 ||
                                existing.dci.rnti != dci.rnti)
@@ -1418,10 +1441,13 @@ NbIotUePhy::RecordPendingDlDci(const NbIotDci& dci, Time dciEndTime)
                        }),
         m_pendingDlDcis.end());
 
+    // 3GPP TS 36.213 Sec. 16.4.1: NPDSCH starts at least k0 >= 4 subframes after NPDCCH end.
+    // Allow 500 us lower tolerance for sub-ms LEO NTN slant-range shrinkage across k0.
     const uint32_t k0Ms = std::max<uint32_t>(4, dci.schedulingDelayMs);
     PendingDlDci entry;
+    entry.cellId = cellId;
     entry.dci = dci;
-    entry.dciEndTime = dciEndTime;
+    entry.earliestStart = dciEndTime + MilliSeconds(k0Ms) - MicroSeconds(500);
     entry.expiresAt = dciEndTime + MilliSeconds(k0Ms) + MilliSeconds(20);
     m_pendingDlDcis.push_back(entry);
 }
@@ -1431,7 +1457,11 @@ NbIotUePhy::MatchesPendingDlDci(const PendingDlDci& entry,
                                 const NbIotSpectrumSignalParameters& params,
                                 Time rxStartTime)
 {
-    if (rxStartTime < entry.dciEndTime || rxStartTime > entry.expiresAt)
+    if (rxStartTime < entry.earliestStart || rxStartTime > entry.expiresAt)
+    {
+        return false;
+    }
+    if (entry.cellId != 0 && params.cellId != 0 && entry.cellId != params.cellId)
     {
         return false;
     }
@@ -1463,20 +1493,6 @@ NbIotUePhy::MatchesPendingDlDci(const PendingDlDci& entry,
         return false;
     }
     return true;
-}
-
-bool
-NbIotUePhy::HasMatchingPendingDlDci(const NbIotSpectrumSignalParameters& params,
-                                    Time rxStartTime) const
-{
-    for (const auto& entry : m_pendingDlDcis)
-    {
-        if (MatchesPendingDlDci(entry, params, rxStartTime))
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 bool
@@ -1743,7 +1759,8 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
                            rx.rxNumBands);
 
     // Only enter RX state if burst is broadcast, serving-cell SI, or addressed to this UE
-    // (non-SI NPDSCH additionally requires a matching decoded DL DCI per TS 36.213 Sec. 16.4).
+    // (non-SI NPDSCH consumes a matching decoded DL DCI one-shot at StartRx per TS 36.213
+    // Sec. 16.4 so in-flight bursts are immune to later pruning or duplicate-burst stealing).
     const bool isServingCell = (m_cellId == 0 || nbParams->cellId == m_cellId);
     const bool isSyncOrBch = (nbParams->channelType == NbIotChannelType::NPBCH ||
                               nbParams->channelType == NbIotChannelType::NPSS_NSSS);
@@ -1753,16 +1770,23 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
     const bool isPaging =
         isServingCell && (nbParams->rnti == 0) && (nbParams->dci.format == NbIotDciFormat::DCI_N2);
     const bool matchesRnti = isServingCell && (m_rnti != 0 && nbParams->rnti == m_rnti);
-    const bool matchesRaRnti = isServingCell && (m_raRnti != 0 && nbParams->rnti == m_raRnti);
+    const bool matchesRaRnti =
+        isServingCell && (m_raRnti != 0 && nbParams->rnti == m_raRnti && nbParams->dci.isRar);
     const bool isInitialRaRar =
         isServingCell && (m_rnti == 0 && m_raRnti != 0 && nbParams->dci.isRar);
 
     bool isForMe = isSyncOrBch || isBroadcastSib31;
     if (!isForMe && (isPaging || matchesRnti || matchesRaRnti || isInitialRaRar))
     {
-        isForMe = (nbParams->channelType == NbIotChannelType::NPDSCH)
-                      ? HasMatchingPendingDlDci(*nbParams, rx.startTime)
-                      : true;
+        if (nbParams->channelType == NbIotChannelType::NPDSCH)
+        {
+            rx.dlDciAuthorized = ConsumeMatchingPendingDlDci(*nbParams, rx.startTime);
+            isForMe = rx.dlDciAuthorized;
+        }
+        else
+        {
+            isForMe = true;
+        }
     }
 
     if (isForMe && m_state == NbIotPhyState::IDLE)
@@ -1889,7 +1913,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
     //   (m_rnti == 0 && m_raRnti != 0) prior to Temporary C-RNTI assignment.
     const bool isPaging = (p->rnti == 0) && (p->dci.format == NbIotDciFormat::DCI_N2);
     const bool matchesRnti = (m_rnti != 0 && p->rnti == m_rnti);
-    const bool matchesRaRnti = (m_raRnti != 0 && p->rnti == m_raRnti);
+    const bool matchesRaRnti = (m_raRnti != 0 && p->rnti == m_raRnti && p->dci.isRar);
     const bool isInitialRaRar = (m_rnti == 0 && m_raRnti != 0 && p->dci.isRar);
     const bool targeted =
         isBroadcastSib31 || isPaging || matchesRnti || matchesRaRnti || isInitialRaRar;
@@ -1898,12 +1922,12 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
-    // 3GPP TS 36.213 Sec. 16.4: Non-SI NPDSCH demodulation requires a matching previously
-    // decoded DL DCI (DCI_N1 or DCI_N2) on NPDCCH; missed/failed NPDCCH results in DTX with
-    // no demodulation and no DL HARQ soft-buffer mutation.
+    // 3GPP TS 36.213 Sec. 16.4: Non-SI NPDSCH demodulation requires authorization from a
+    // matching previously decoded DL DCI (consumed one-shot at StartRx); missed/failed NPDCCH
+    // results in DTX with no demodulation and no DL HARQ soft-buffer mutation.
     if (p->channelType == NbIotChannelType::NPDSCH && !isBroadcastSib31)
     {
-        if (!ConsumeMatchingPendingDlDci(*p, rx.startTime))
+        if (!rx.dlDciAuthorized)
         {
             return;
         }
@@ -1961,7 +1985,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
             if (p->dci.format == NbIotDciFormat::DCI_N1 ||
                 p->dci.format == NbIotDciFormat::DCI_N2)
             {
-                RecordPendingDlDci(p->dci, Simulator::Now());
+                RecordPendingDlDci(p->cellId, p->dci, Simulator::Now());
             }
             if (!m_dciRxCb.IsNull())
             {
