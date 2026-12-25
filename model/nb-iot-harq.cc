@@ -84,6 +84,7 @@ NbIotHarqManager::SetNumProcesses(uint8_t numProcesses)
     }
     m_procs.assign(m_numProcesses, NbIotHarqProcess{});
     m_rxBuffers.assign(m_numProcesses, RxSoftBuffer{});
+    m_rxDeliveryStates.assign(m_numProcesses, RxDeliveryState{});
     for (uint8_t i = 0; i < m_numProcesses; ++i)
     {
         m_procs[i].processId = i;
@@ -321,11 +322,17 @@ NbIotHarqManager::GetRxPriorSinrLinear(uint8_t processId, bool ndi)
         return 0.0;
     }
     auto& buf = m_rxBuffers[processId];
-    if (!buf.valid || buf.ndi != ndi)
+    if (!buf.hasNdi || buf.ndi != ndi)
     {
         buf.valid = false;
         buf.sinrLinear = 0.0;
+        buf.hasNdi = true;
         buf.ndi = ndi;
+        buf.decoded = false;
+        return 0.0;
+    }
+    if (buf.decoded || !buf.valid)
+    {
         return 0.0;
     }
     return buf.sinrLinear;
@@ -342,17 +349,63 @@ NbIotHarqManager::UpdateRxCombiningState(uint8_t processId,
         return;
     }
     auto& buf = m_rxBuffers[processId];
-    if (success)
+    if (!buf.hasNdi || buf.ndi != ndi)
     {
+        buf.hasNdi = true;
+        buf.ndi = ndi;
+        buf.decoded = false;
         buf.valid = false;
         buf.sinrLinear = 0.0;
     }
-    else
+
+    if (success)
+    {
+        buf.decoded = true;
+        buf.valid = false;
+        buf.sinrLinear = 0.0;
+    }
+    else if (!buf.decoded)
     {
         buf.valid = true;
-        buf.ndi = ndi;
         buf.sinrLinear = combinedSinrLinear;
     }
+}
+
+bool
+NbIotHarqManager::IsRxTbAlreadyDecoded(uint8_t processId, bool ndi) const
+{
+    if (processId >= m_rxDeliveryStates.size())
+    {
+        return false;
+    }
+    const auto& rx = m_rxDeliveryStates[processId];
+    return rx.hasNdi && rx.ndi == ndi && rx.decoded;
+}
+
+bool
+NbIotHarqManager::RecordRxMacOutcome(uint8_t processId, bool ndi, bool success)
+{
+    if (processId >= m_rxDeliveryStates.size())
+    {
+        return false;
+    }
+    auto& rx = m_rxDeliveryStates[processId];
+    if (!rx.hasNdi || rx.ndi != ndi)
+    {
+        rx.hasNdi = true;
+        rx.ndi = ndi;
+        rx.decoded = success;
+        return false;
+    }
+    if (rx.decoded)
+    {
+        return true;
+    }
+    if (success)
+    {
+        rx.decoded = true;
+    }
+    return false;
 }
 
 void
@@ -368,8 +421,11 @@ NbIotHarqManager::Reset()
     }
     for (auto& buf : m_rxBuffers)
     {
-        buf.valid = false;
-        buf.sinrLinear = 0.0;
+        buf = RxSoftBuffer{};
+    }
+    for (auto& rx : m_rxDeliveryStates)
+    {
+        rx = RxDeliveryState{};
     }
 }
 
