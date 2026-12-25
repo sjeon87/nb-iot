@@ -437,6 +437,13 @@ NbIotEnbPhy::GetTypeId()
                           TimeValue(MilliSeconds(500)),
                           MakeTimeAccessor(&NbIotEnbPhy::m_beaconPeriod),
                           MakeTimeChecker())
+            .AddAttribute("NpbchRepetitions",
+                          "Effective NPBCH repetition combining factor across the 640 ms TTI "
+                          "(3GPP TS 36.211 Sec. 10.2.4 / TS 36.212 Sec. 6.4.1: 8 blocks x 8 "
+                          "repetitions = 64 subframes).",
+                          UintegerValue(64),
+                          MakeUintegerAccessor(&NbIotEnbPhy::m_npbchRepetitions),
+                          MakeUintegerChecker<uint16_t>(1, 2048))
             .AddAttribute("NprachCaptureEnabled",
                           "If true, allow capture effect on same-preamble NPRACH collisions.",
                           BooleanValue(false),
@@ -451,6 +458,7 @@ NbIotEnbPhy::GetTypeId()
 
 NbIotEnbPhy::NbIotEnbPhy()
     : m_beaconPeriod(MilliSeconds(500)),
+      m_npbchRepetitions(64),
       m_nprachCaptureEnabled(false),
       m_operationStarted(false),
       m_nprachCollisions(0)
@@ -551,7 +559,9 @@ NbIotEnbPhy::SendBroadcastBeacon()
     params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
     params->startTone = 0;
     params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
-    params->repetitions = 1;
+    params->repetitions = std::max<uint16_t>(1, m_npbchRepetitions);
+    // Keep 1 ms burst duration (subframe #0 per 10 ms frame) to avoid artificial 64 ms
+    // self-interference with concurrent NPDCCH/NPDSCH transmissions.
     params->duration = MilliSeconds(1);
     params->txPhy = this;
     params->txAntenna = m_antenna;

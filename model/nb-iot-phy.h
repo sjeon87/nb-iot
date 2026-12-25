@@ -474,6 +474,7 @@ class NbIotEnbPhy : public NbIotPhy
     void DeliverNpuschF2ToMac(uint16_t rnti, uint8_t harqId, bool ack, bool success);
 
     Time m_beaconPeriod;                            ///< NPBCH/SIB31-NB broadcast interval
+    uint16_t m_npbchRepetitions;                    ///< NPBCH repetitions per 640 ms TTI
     bool m_nprachCaptureEnabled;                    ///< Allow capture effect on NPRACH collisions
     bool m_operationStarted;                        ///< Guard against double StartOperation
     EventId m_beaconEvent;                          ///< Periodic beacon timer
