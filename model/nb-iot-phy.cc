@@ -422,6 +422,52 @@ NbIotPhy::MapSignalBandsToRxGrid(NbIotSubcarrierSpacing sigScs,
 }
 
 double
+NbIotPhy::ComputeRxBeamRolloffDb(const NbIotSpectrumSignalParameters& params) const
+{
+    if (IsDlChannel(params.channelType))
+    {
+        // Downlink (satellite spot beam -> UE): the directional beam antenna resides at the
+        // transmitting eNB/satellite, so evaluate the transmitting cell's spot-beam roll-off
+        // toward this receiving UE's mobility (3GPP TR 38.811 Sec. 6.4.1 / TR 36.763).
+        if (!m_mobility)
+        {
+            return params.extraBeamGainDb;
+        }
+        if (auto txNbPhy = DynamicCast<NbIotPhy>(params.txPhy))
+        {
+            Ptr<NbIotNtnModel> txNtn = txNbPhy->GetNtnModel();
+            if (txNtn && txNtn->IsNtnEnabled())
+            {
+                return txNtn->ComputeBeamRolloffDb(m_mobility);
+            }
+        }
+        const bool isServingCell =
+            (m_cellId == 0 || params.cellId == 0 || params.cellId == m_cellId);
+        if (isServingCell && m_ntnModel && m_ntnModel->IsNtnEnabled())
+        {
+            return m_ntnModel->ComputeBeamRolloffDb(m_mobility);
+        }
+        return params.extraBeamGainDb;
+    }
+
+    // Uplink (UE -> satellite spot beam): the directional beam antenna resides at this
+    // receiving eNB/satellite (m_ntnModel), so evaluate this eNB's spot-beam roll-off toward
+    // the transmitting UE regardless of which cell/beam serves that UE
+    // (3GPP TR 38.811 Sec. 6.4.1 / TR 36.763).
+    Ptr<const MobilityModel> txUeMob = params.txMobility;
+    if (!txUeMob && params.txPhy)
+    {
+        txUeMob = params.txPhy->GetMobility();
+    }
+    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && txUeMob)
+    {
+        return m_ntnModel->ComputeBeamRolloffDb(txUeMob);
+    }
+    const bool isServingCell = (m_cellId == 0 || params.cellId == 0 || params.cellId == m_cellId);
+    return isServingCell ? params.extraBeamGainDb : 0.0;
+}
+
+double
 NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
 {
     if (!target.params)
@@ -433,6 +479,7 @@ NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
     const uint8_t tStart = target.rxStartBand;
     const uint8_t tEnd = static_cast<uint8_t>(target.rxStartBand + target.rxNumBands);
     const bool targetIsDl = IsDlChannel(target.params->channelType);
+    const bool targetHasPositiveDuration = (target.endTime > target.startTime);
 
     for (const auto& other : m_activeRx)
     {
@@ -440,10 +487,17 @@ NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
         {
             continue;
         }
+        // Adjacent back-to-back bursts sharing an exact boundary contribute zero overlap.
+        if (targetHasPositiveDuration &&
+            (other.endTime <= target.startTime || other.startTime >= target.endTime))
+        {
+            continue;
+        }
         // Within a single NB-IoT cell's 180 kHz DL carrier, physical channels
         // (NPSS/NSSS, NPBCH, NPDCCH, NPDSCH) are orthogonally time/RE-multiplexed by
         // the serving eNB and do not produce intra-cell DL self-interference
-        // (3GPP TS 36.211 Sec. 10.2). Inter-cell DL and intra-cell UL remain interferers.
+        // (3GPP TS 36.211 Sec. 10.2). Inter-cell DL and both intra- and inter-cell UL
+        // remain co-channel interferers.
         if (targetIsDl && IsDlChannel(other.params->channelType))
         {
             const bool sameCell =
@@ -460,24 +514,33 @@ NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
         const uint8_t ovEnd = std::min(tEnd, oEnd);
         if (ovStart < ovEnd)
         {
-            interferenceW += NbIotSpectrumValueHelper::IntegratePowerWatts(other.params->psd,
-                                                                           ovStart,
-                                                                           ovEnd - ovStart);
+            double otherPowerW = NbIotSpectrumValueHelper::IntegratePowerWatts(other.params->psd,
+                                                                               ovStart,
+                                                                               ovEnd - ovStart);
+            const double otherBeamRolloffDb = ComputeRxBeamRolloffDb(*other.params);
+            otherPowerW *= NbIotSpec::DbToLinear(otherBeamRolloffDb);
+            interferenceW += otherPowerW;
         }
     }
     return interferenceW;
 }
 
 void
-NbIotPhy::RefreshActiveInterference()
+NbIotPhy::IntegrateActiveInterference(Time now)
 {
     for (auto& rx : m_activeRx)
     {
-        double interfW = ComputeInterferenceWatts(rx);
-        if (interfW > rx.peakInterferenceWatts)
+        if (now <= rx.lastInterfUpdateTime)
         {
-            rx.peakInterferenceWatts = interfW;
+            continue;
         }
+        const Time intervalEnd = std::min(now, rx.endTime);
+        if (intervalEnd > rx.lastInterfUpdateTime)
+        {
+            const double dtSec = (intervalEnd - rx.lastInterfUpdateTime).GetSeconds();
+            rx.interferenceEnergyJ += ComputeInterferenceWatts(rx) * dtSec;
+        }
+        rx.lastInterfUpdateTime = now;
     }
 }
 
@@ -488,6 +551,7 @@ NbIotPhy::RemoveActiveReception(uint64_t rxId)
     {
         if (it->rxId == rxId)
         {
+            IntegrateActiveInterference(Simulator::Now());
             m_activeRx.erase(it);
             return;
         }
@@ -960,16 +1024,18 @@ NbIotEnbPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         return;
     }
 
-    if (nbParams->cellId != 0 && nbParams->cellId != m_cellId)
-    {
-        return;
-    }
+    const Time now = Simulator::Now();
+    IntegrateActiveInterference(now);
+
+    const bool isServingCell =
+        (m_cellId == 0 || nbParams->cellId == 0 || nbParams->cellId == m_cellId);
 
     ActiveReception rx;
     rx.rxId = m_nextRxId++;
     rx.params = nbParams;
-    rx.startTime = Simulator::Now();
-    rx.endTime = rx.startTime + nbParams->duration;
+    rx.startTime = now;
+    rx.endTime = now + nbParams->duration;
+    rx.lastInterfUpdateTime = now;
     MapSignalBandsToRxGrid(nbParams->scs,
                            nbParams->startTone,
                            nbParams->numTones,
@@ -977,13 +1043,22 @@ NbIotEnbPhy::StartRx(Ptr<SpectrumSignalParameters> params)
                            rx.rxStartBand,
                            rx.rxNumBands);
 
-    // Detect NPRACH preamble collision if another active NPRACH uses the same SCS and subcarrier
-    if (nbParams->channelType == NbIotChannelType::NPRACH)
+    // Detect intra-cell NPRACH preamble collision only between overlapping serving-cell
+    // NPRACH bursts on the same SCS and subcarrier; neighbor-cell UL bursts remain
+    // co-channel RF interferers without triggering serving-cell collision drops
+    // (3GPP TS 36.211 Sec. 10.1.6 / TR 36.763).
+    if (isServingCell && nbParams->channelType == NbIotChannelType::NPRACH)
     {
         for (auto& existing : m_activeRx)
         {
-            if (existing.params && existing.params->channelType == NbIotChannelType::NPRACH &&
-                existing.params->scs == nbParams->scs &&
+            if (!existing.params)
+            {
+                continue;
+            }
+            const bool existingServing = (m_cellId == 0 || existing.params->cellId == 0 ||
+                                          existing.params->cellId == m_cellId);
+            if (existingServing && existing.params->channelType == NbIotChannelType::NPRACH &&
+                existing.endTime > rx.startTime && existing.params->scs == nbParams->scs &&
                 existing.params->startTone == nbParams->startTone)
             {
                 existing.collided = true;
@@ -996,7 +1071,6 @@ NbIotEnbPhy::StartRx(Ptr<SpectrumSignalParameters> params)
 
     rx.endEvent = Simulator::Schedule(nbParams->duration, &NbIotEnbPhy::EndRx, this, rx.rxId);
     m_activeRx.push_back(rx);
-    RefreshActiveInterference();
 }
 
 void
@@ -1011,8 +1085,12 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
         return;
     }
 
+    IntegrateActiveInterference(Simulator::Now());
+
     ActiveReception rx = *it;
-    double interfW = std::max(rx.peakInterferenceWatts, ComputeInterferenceWatts(rx));
+    const double durationSec = (rx.endTime - rx.startTime).GetSeconds();
+    const double interfW = (durationSec > 0.0) ? (rx.interferenceEnergyJ / durationSec)
+                                               : ComputeInterferenceWatts(rx);
     m_activeRx.erase(it);
 
     auto p = rx.params;
@@ -1021,8 +1099,14 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
         return;
     }
 
+    // Neighbor-cell UL bursts are tracked in m_activeRx strictly for co-channel interference;
+    // do not decode, trace, update UL HARQ, or deliver them to this serving cell's MAC.
+    if (m_cellId != 0 && p->cellId != 0 && p->cellId != m_cellId)
+    {
+        return;
+    }
+
     // Check NTN visibility (both service link and Transparent feeder link)
-    double beamRolloffDb = p->extraBeamGainDb;
     if (m_ntnModel && m_ntnModel->IsNtnEnabled() && p->txMobility)
     {
         auto metrics = m_ntnModel->ComputeLinkMetrics(p->txMobility, nullptr, true, m_ulCenterFreqHz);
@@ -1034,8 +1118,8 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
             m_rxTrace(m_cellId, p->rnti, p->channelType, -100.0, 1.0, false);
             return;
         }
-        beamRolloffDb = m_ntnModel->ComputeBeamRolloffDb(p->txMobility);
     }
+    const double beamRolloffDb = ComputeRxBeamRolloffDb(*p);
 
     // Handle NPRACH collision
     if (p->channelType == NbIotChannelType::NPRACH && rx.collided && !m_nprachCaptureEnabled)
@@ -1746,11 +1830,15 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
         return;
     }
 
+    const Time now = Simulator::Now();
+    IntegrateActiveInterference(now);
+
     ActiveReception rx;
     rx.rxId = m_nextRxId++;
     rx.params = nbParams;
-    rx.startTime = Simulator::Now();
-    rx.endTime = rx.startTime + nbParams->duration;
+    rx.startTime = now;
+    rx.endTime = now + nbParams->duration;
+    rx.lastInterfUpdateTime = now;
     MapSignalBandsToRxGrid(nbParams->scs,
                            nbParams->startTone,
                            nbParams->numTones,
@@ -1796,7 +1884,6 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
 
     rx.endEvent = Simulator::Schedule(nbParams->duration, &NbIotUePhy::EndRx, this, rx.rxId);
     m_activeRx.push_back(rx);
-    RefreshActiveInterference();
 }
 
 void
@@ -1811,8 +1898,12 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
+    IntegrateActiveInterference(Simulator::Now());
+
     ActiveReception rx = *it;
-    double interfW = std::max(rx.peakInterferenceWatts, ComputeInterferenceWatts(rx));
+    const double durationSec = (rx.endTime - rx.startTime).GetSeconds();
+    const double interfW = (durationSec > 0.0) ? (rx.interferenceEnergyJ / durationSec)
+                                               : ComputeInterferenceWatts(rx);
     m_activeRx.erase(it);
 
     if (m_activeRx.empty() && m_state == NbIotPhyState::RX)
@@ -1826,18 +1917,38 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
-    // Compute NTN DL visibility, closed-loop AFC residual CFO, and beam rolloff.
+    const bool isServingCell = (m_cellId == 0 || p->cellId == m_cellId);
+
+    // Filter non-serving cell non-beacon traffic early so neighbor-cell interferers do not
+    // perturb serving-cell NTN metrics or RNG state.
+    if (p->channelType != NbIotChannelType::NPBCH && !isServingCell)
+    {
+        return;
+    }
+
+    // Compute NTN DL visibility, closed-loop AFC residual CFO, and beam roll-off.
     // Per 3GPP TR 36.763 Sec. 6.2.1, DL reception relies on NPSS/NSSS/NRS closed-loop AFC
     // rather than UL GNSS open-loop pre-compensation or cached SIB31-NB ephemeris.
     double residualCfoHz = 0.0;
     double residualTimingErrorUs = 0.0;
-    double beamRolloffDb = 0.0;
-    if (m_ntnModel && m_ntnModel->IsNtnEnabled() && m_mobility)
+    bool ntnVisible = true;
+    Ptr<NbIotNtnModel> linkNtnModel = m_ntnModel;
+    if (!isServingCell)
     {
-        m_lastNtnMetrics =
-            m_ntnModel->ComputeLinkMetrics(m_mobility, nullptr, false, m_dlCenterFreqHz);
-        m_ntnVisible = m_lastNtnMetrics.visible;
-        if (!m_ntnVisible)
+        auto txNbPhy = DynamicCast<NbIotPhy>(p->txPhy);
+        linkNtnModel = txNbPhy ? txNbPhy->GetNtnModel() : nullptr;
+    }
+    if (linkNtnModel && linkNtnModel->IsNtnEnabled() && m_mobility)
+    {
+        NbIotNtnLinkMetrics metrics =
+            linkNtnModel->ComputeLinkMetrics(m_mobility, nullptr, false, m_dlCenterFreqHz);
+        ntnVisible = metrics.visible;
+        if (isServingCell)
+        {
+            m_lastNtnMetrics = metrics;
+            m_ntnVisible = metrics.visible;
+        }
+        if (!ntnVisible)
         {
             if (p->channelType == NbIotChannelType::NPBCH && !m_beaconRxCb.IsNull())
             {
@@ -1845,10 +1956,10 @@ NbIotUePhy::EndRx(uint64_t rxId)
             }
             return;
         }
-        residualCfoHz = m_lastNtnMetrics.residualCfoHz;
-        residualTimingErrorUs = m_lastNtnMetrics.residualTimingErrorUs;
-        beamRolloffDb = m_ntnModel->ComputeBeamRolloffDb(m_mobility);
+        residualCfoHz = metrics.residualCfoHz;
+        residualTimingErrorUs = metrics.residualTimingErrorUs;
     }
+    const double beamRolloffDb = ComputeRxBeamRolloffDb(*p);
 
     double signalW =
         NbIotSpectrumValueHelper::IntegratePowerWatts(p->psd, rx.rxStartBand, rx.rxNumBands);
@@ -1885,21 +1996,15 @@ NbIotUePhy::EndRx(uint64_t rxId)
         const double nrsrpDbm = NbIotSpec::WattsToDbm(signalW / numRe);
         const double combinedSinrDb = NbIotSpec::LinearToDb(combinedSinrLin);
 
-        if (p->cellId == m_cellId || m_cellId == 0)
+        if (isServingCell)
         {
             m_lastRsrpDbm = nrsrpDbm;
             m_lastSinrDb = combinedSinrDb;
         }
         if (!m_beaconRxCb.IsNull())
         {
-            m_beaconRxCb(p->cellId, nrsrpDbm, NbIotSib31Ntn{}, m_ntnVisible);
+            m_beaconRxCb(p->cellId, nrsrpDbm, NbIotSib31Ntn{}, ntnVisible);
         }
-        return;
-    }
-
-    // Filter non-serving cell traffic
-    if (m_cellId != 0 && p->cellId != m_cellId)
-    {
         return;
     }
 

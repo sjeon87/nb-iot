@@ -226,7 +226,8 @@ class NbIotPhy : public SpectrumPhy
         Time endTime{Seconds(0)};                     ///< Arrival end time
         bool collided{false};                         ///< True if NPRACH preamble collided
         bool dlDciAuthorized{false};                  ///< True if non-SI NPDSCH matched DL DCI
-        double peakInterferenceWatts{0.0};            ///< Peak overlapping interference (W)
+        Time lastInterfUpdateTime{Seconds(0)};        ///< Last timestamp of interference integration
+        double interferenceEnergyJ{0.0};              ///< Time-integrated interference energy (J)
         EventId endEvent{};                           ///< Scheduled EndRx event
     };
 
@@ -261,22 +262,40 @@ class NbIotPhy : public SpectrumPhy
                                        uint8_t& outNumBands);
 
     /**
-     * @brief Compute overlapping co-channel interference power (W) from other active bursts.
+     * @brief Compute NTN spot-beam gain roll-off (dB) for an incoming burst at this receiver
+     * (3GPP TR 38.811 Sec. 6.4.1 / TR 36.763).
+     *
+     * On downlink, the directional spot beam resides at the transmitting satellite cell, so the
+     * transmitting PHY's NTN model is evaluated toward this UE's mobility. On uplink, the
+     * directional spot beam resides at this receiving satellite cell, so this eNB's NTN model is
+     * evaluated toward the transmitting UE's mobility regardless of the UE's serving cell.
+     *
+     * @param params Incoming signal parameters.
+     * @return Beam gain roll-off in dB (<= 0 dB in NTN spot-beam mode, 0 dB otherwise).
+     */
+    double ComputeRxBeamRolloffDb(const NbIotSpectrumSignalParameters& params) const;
+
+    /**
+     * @brief Compute instantaneous overlapping co-channel interference power (W) from other
+     * active bursts, applying each interferer's NTN spot-beam roll-off.
      *
      * Same-cell downlink channels (NPSS/NSSS, NPBCH, NPDCCH, NPDSCH) are orthogonally
      * multiplexed on the serving cell's 180 kHz carrier (3GPP TS 36.211 Sec. 10.2) and are
-     * excluded from intra-cell self-interference, while inter-cell DL and intra-cell UL bursts
-     * are summed as co-channel interferers.
+     * excluded from intra-cell self-interference, while inter-cell DL and both intra- and
+     * inter-cell UL bursts are summed as co-channel interferers.
      *
      * @param target Reception being evaluated.
-     * @return Total interfering power in Watts over target's active bands.
+     * @return Total instantaneous interfering power in Watts over target's active bands.
      */
     double ComputeInterferenceWatts(const ActiveReception& target) const;
 
     /**
-     * @brief Update peak interference on all active receptions whenever a new burst arrives.
+     * @brief Integrate piecewise-constant overlapping interference energy up to @p now for all
+     * active receptions before the active reception set changes.
+     *
+     * @param now Current simulation timestamp.
      */
-    void RefreshActiveInterference();
+    void IntegrateActiveInterference(Time now);
 
     /**
      * @brief Remove an active reception by rxId.

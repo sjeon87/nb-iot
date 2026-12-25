@@ -7,6 +7,7 @@
 #include "ns3/boolean.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/double.h"
+#include "ns3/geocentric-constant-position-mobility-model.h"
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nb-iot-common.h"
 #include "ns3/nb-iot-error-model.h"
@@ -212,6 +213,92 @@ struct UlNpuschF1Observer
         {
             successCount++;
         }
+    }
+};
+
+/**
+ * @brief Passive observer for NbIotEnbPhy NPUSCH Format 2 HARQ-ACK/NACK evaluations.
+ */
+struct UlNpuschF2Observer
+{
+    uint32_t totalCount{0};   ///< Total NPUSCH Format 2 evaluation callbacks
+    uint32_t successCount{0}; ///< Successful NPUSCH Format 2 decodes
+
+    /**
+     * @brief Record an NPUSCH Format 2 reception evaluation from NbIotEnbPhy.
+     *
+     * @param rnti UE C-RNTI.
+     * @param harqId HARQ process ID.
+     * @param ack Decoded ACK/NACK flag.
+     * @param success True if decoded reliably.
+     */
+    void OnNpuschF2Rx(uint16_t /* rnti */, uint8_t /* harqId */, bool /* ack */, bool success)
+    {
+        totalCount++;
+        if (success)
+        {
+            successCount++;
+        }
+    }
+};
+
+/**
+ * @brief Passive spy for NbIotEnbPhy UL HARQ Chase-combining callbacks.
+ */
+struct UlHarqSpy
+{
+    uint32_t queryCount{0};  ///< Count of GetUlHarqPriorSinrCallback invocations
+    uint32_t updateCount{0}; ///< Count of UpdateUlHarqSinrCallback invocations
+
+    /**
+     * @brief Return zero prior UL HARQ SINR while recording the query.
+     *
+     * @param rnti UE C-RNTI.
+     * @param harqId HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @return Always 0.0 linear prior SINR.
+     */
+    double OnGetPriorSinr(uint16_t /* rnti */, uint8_t /* harqId */, bool /* ndi */)
+    {
+        queryCount++;
+        return 0.0;
+    }
+
+    /**
+     * @brief Record an UL HARQ soft-buffer update callback.
+     *
+     * @param rnti UE C-RNTI.
+     * @param harqId HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @param combinedSinrLin Combined linear SINR.
+     * @param success Decoding outcome.
+     */
+    void OnUpdateSinr(uint16_t /* rnti */,
+                      uint8_t /* harqId */,
+                      bool /* ndi */,
+                      double /* combinedSinrLin */,
+                      bool /* success */)
+    {
+        updateCount++;
+    }
+};
+
+/**
+ * @brief Passive observer for NbIotEnbPhy NprachCollision trace notifications.
+ */
+struct NprachCollisionObserver
+{
+    uint32_t count{0}; ///< Cumulative NprachCollision trace events
+
+    /**
+     * @brief Record an NprachCollision trace event.
+     *
+     * @param cellId Serving cell ID.
+     * @param preambleId Colliding preamble index.
+     */
+    void OnCollision(uint16_t /* cellId */, uint32_t /* preambleId */)
+    {
+        count++;
     }
 };
 
@@ -2441,8 +2528,9 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
 
         // Phase B: Direct ComputeInterferenceWatts() check:
         // B1: Same-cell DL overlap -> ZERO self-interference (+20 dB SNR, BLER=0).
-        // B2: Inter-cell DL overlap (cell 2 at equal RX power) -> ~0 dB SINR, BLER=1.
-        // B3: Intra-cell UL overlap (UE1 + UE2 in cell 1 at equal RX power) -> ~0 dB SINR, BLER=1.
+        // B2: Inter-cell DL partial overlap (cell 2 [84..88] on [80..90] = 40% at equal RX power)
+        //     -> time-weighted SINR ~ +3.87 dB, MCS 13 BLER ~ 1.
+        // B3: Intra-cell UL full overlap (UE1 + UE2 in cell 1 at equal RX power) -> ~0 dB SINR.
         {
             DlBeaconObserver beaconObs;
             DlDciObserver dciObs;
@@ -2469,6 +2557,8 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
             const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
             const double expectedEqualInterfSinrDb =
                 NbIotSpec::LinearToDb(1.0 / (1.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+            const double expectedPartial40PctInterfSinrDb =
+                NbIotSpec::LinearToDb(1.0 / (0.4 + NbIotSpec::DbToLinear(-targetSnrDb)));
 
             auto enb1Node = CreateObject<Node>();
             auto enb2Node = CreateObject<Node>();
@@ -2675,7 +2765,7 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
             });
 
             // B2 (t=80..90 ms): Serving cell 1 NPDSCH overlapped by neighbor cell 2 NPDSCH [84..88]
-            // at equal RX power -> must still suffer inter-cell interference (~-0.04 dB).
+            // (4 ms / 10 ms = 40% overlap) at equal RX power -> time-weighted SINR ~ +3.87 dB.
             Simulator::Schedule(MilliSeconds(80), [&]() {
                 auto p = makeDlBurst(enb1Phy,
                                      1,
@@ -2766,7 +2856,8 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                     0.1,
                     "Serving-cell DL NPDCCH must experience zero self-interference");
 
-                // B2: Inter-cell DL NPDSCH (cell 2 vs cell 1) -> full interference (~-0.04 dB).
+                // B2: Inter-cell DL NPDSCH (cell 2 [84..88] vs cell 1 [80..90]) -> 40% overlap
+                // time-weighted interference (~+3.87 dB), still failing MCS 13 (sinr50=+8.3 dB).
                 NS_TEST_EXPECT_MSG_EQ(ue1Targeted[4].channelType,
                                       NbIotChannelType::NPDSCH,
                                       "Record 4 must be B2 inter-cell interfered NPDSCH");
@@ -2776,10 +2867,10 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
                                       "13 NPDSCH");
                 NS_TEST_EXPECT_MSG_EQ_TOL(
                     ue1Targeted[4].combinedSinrDb,
-                    expectedEqualInterfSinrDb,
+                    expectedPartial40PctInterfSinrDb,
                     0.1,
-                    "Inter-cell DL co-channel interference must still be summed in "
-                    "ComputeInterferenceWatts()");
+                    "Inter-cell DL partial overlap (4 ms / 10 ms = 40%) must apply time-weighted "
+                    "interference integration (+3.87 dB) rather than uniform peak interference");
             }
             NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
                                   2u,
@@ -2974,6 +3065,1503 @@ class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify 3GPP TR 36.763 / TR 38.811 inter-cell UL interference tracking, time-weighted
+ * overlap interference integration across DL and UL, and NTN spot-beam roll-off on interferers.
+ */
+class NbIotInterCellUlTimeWeightedInterfAndBeamRolloffTestCase : public TestCase
+{
+  public:
+    NbIotInterCellUlTimeWeightedInterfAndBeamRolloffTestCase()
+        : TestCase("NB-IoT inter-cell UL interference, time-weighted overlap integration, and "
+                   "interferer NTN beam roll-off")
+    {
+    }
+
+  private:
+    /**
+     * @brief Helper to construct an UL NPUSCH Format 1 DCI with given tone allocation, RU index,
+     * MCS, and repetition count.
+     *
+     * @param rnti Source UE C-RNTI.
+     * @param mcs UL MCS index (0..13).
+     * @param iRu Resource unit index I_RU (0..7).
+     * @param numTones Number of 15 kHz subcarriers (1, 3, 6, or 12).
+     * @param startTone First subcarrier index.
+     * @param repetitions Repetition count R.
+     * @param harqId UL HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @return Populated NbIotDci structure.
+     */
+    static NbIotDci MakeUlF1Dci(uint16_t rnti,
+                                uint8_t mcs,
+                                uint8_t iRu,
+                                uint8_t numTones,
+                                uint8_t startTone,
+                                uint16_t repetitions,
+                                uint8_t harqId = 0,
+                                bool ndi = true)
+    {
+        NbIotDci dci;
+        dci.format = NbIotDciFormat::DCI_N0;
+        dci.rnti = rnti;
+        dci.mcs = mcs;
+        dci.resourceIndex = iRu;
+        dci.numTones = numTones;
+        dci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        dci.startSubcarrier = startTone;
+        dci.repetitions = repetitions;
+        dci.harqProcessId = harqId;
+        dci.ndi = ndi;
+        dci.tbsBits = NbIotSpec::GetUlTbsBits(mcs, iRu);
+        return dci;
+    }
+
+    /**
+     * @brief Helper to construct a DL NPDSCH DCI_N1 assignment.
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param mcs DL MCS index (0..13).
+     * @param iSf Subframe index I_SF (0..7).
+     * @param repetitions Repetition count R.
+     * @param harqId DL HARQ process ID.
+     * @param ndi New Data Indicator bit.
+     * @return Populated NbIotDci structure.
+     */
+    static NbIotDci MakeDlDci(uint16_t rnti,
+                              uint8_t mcs,
+                              uint8_t iSf,
+                              uint16_t repetitions,
+                              uint8_t harqId = 0,
+                              bool ndi = true)
+    {
+        NbIotDci dci;
+        dci.format = NbIotDciFormat::DCI_N1;
+        dci.rnti = rnti;
+        dci.mcs = mcs;
+        dci.resourceIndex = iSf;
+        dci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+        dci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        dci.repetitions = repetitions;
+        dci.schedulingDelayMs = 4;
+        dci.harqProcessId = harqId;
+        dci.ndi = ndi;
+        dci.harqFeedbackDisabled = true;
+        dci.tbsBits = NbIotSpec::GetDlTbsBits(mcs, iSf);
+        return dci;
+    }
+
+    /**
+     * @brief Sub-bug 1: Verify NbIotEnbPhy tracks non-serving-cell UL bursts (cellId != m_cellId)
+     * as co-channel interferers across NPUSCH_F1, NPUSCH_F2, and NPRACH without leaking neighbor
+     * traffic into serving-cell RxTrace, MAC callbacks, UL HARQ soft buffers, or intra-cell
+     * NPRACH collision detection, and without interfering across orthogonal subcarriers.
+     */
+    void VerifyInterCellUlInterferenceAndServingCellIsolation()
+    {
+        PhyRxTraceObserver enbRxObs;
+        UlNpuschF1Observer f1Obs;
+        UlNpuschF2Observer f2Obs;
+        UlNprachObserver nprachObs;
+        UlHarqSpy harqSpy;
+        NprachCollisionObserver collObs;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double enbNfDb = 5.0;
+        constexpr double targetSnrDb = 20.0;
+        constexpr uint16_t ue1Rnti = 1001;
+        constexpr uint16_t ue2Rnti = 2001;
+        constexpr uint16_t ue2bRnti = 2002;
+
+        const double ulNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
+
+        auto enb1Node = CreateObject<Node>();
+        auto ue1Node = CreateObject<Node>();
+        auto ue2Node = CreateObject<Node>();
+        auto ue2bNode = CreateObject<Node>();
+
+        // Equidistant 300 m placement -> identical 1.000 us propagation delay for all UL links.
+        auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto ue2Mob = CreateObject<ConstantPositionMobilityModel>();
+        auto ue2bMob = CreateObject<ConstantPositionMobilityModel>();
+        enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+        ue2Mob->SetPosition(Vector(-300.0, 0.0, 0.0));
+        ue2bMob->SetPosition(Vector(0.0, 300.0, 0.0));
+        enb1Node->AggregateObject(enb1Mob);
+        ue1Node->AggregateObject(ue1Mob);
+        ue2Node->AggregateObject(ue2Mob);
+        ue2bNode->AggregateObject(ue2bMob);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetLoss(ue1Mob, enb1Mob, ulLossDb, true);
+        ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb, true);
+        ulLoss->SetLoss(ue2bMob, enb1Mob, ulLossDb, true);
+        ulChannel->SetPropagationDelayModel(ulDelay);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enb1Phy = CreateObject<NbIotEnbPhy>();
+        enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb1Phy->SetCellId(1);
+        enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        enb1Phy->SetNoiseFigureDb(enbNfDb);
+        enb1Phy->SetMobility(enb1Mob);
+        enb1Phy->SetChannel(ulChannel);
+        enb1Phy->GetErrorModel()->AssignStreams(701);
+        enb1Phy->TraceConnectWithoutContext("RxTrace",
+                                            MakeCallback(&PhyRxTraceObserver::OnRx, &enbRxObs));
+        enb1Phy->TraceConnectWithoutContext(
+            "NprachCollision",
+            MakeCallback(&NprachCollisionObserver::OnCollision, &collObs));
+        enb1Phy->SetNpuschF1RxCallback(MakeCallback(&UlNpuschF1Observer::OnNpuschF1Rx, &f1Obs));
+        enb1Phy->SetNpuschF2RxCallback(MakeCallback(&UlNpuschF2Observer::OnNpuschF2Rx, &f2Obs));
+        enb1Phy->SetNprachRxCallback(MakeCallback(&UlNprachObserver::OnNprachRx, &nprachObs));
+        enb1Phy->SetGetUlHarqPriorSinrCallback(MakeCallback(&UlHarqSpy::OnGetPriorSinr, &harqSpy));
+        enb1Phy->SetUpdateUlHarqSinrCallback(MakeCallback(&UlHarqSpy::OnUpdateSinr, &harqSpy));
+
+        auto ue1Phy = CreateObject<NbIotUePhy>();
+        ue1Phy->SetCellId(1);
+        ue1Phy->SetImsi(1);
+        ue1Phy->SetRnti(ue1Rnti);
+        ue1Phy->SetRaRnti(11);
+        ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue1Phy->SetMobility(ue1Mob);
+        ue1Phy->SetTxChannel(ulChannel);
+
+        auto ue2Phy = CreateObject<NbIotUePhy>();
+        ue2Phy->SetCellId(2);
+        ue2Phy->SetImsi(2);
+        ue2Phy->SetRnti(ue2Rnti);
+        ue2Phy->SetRaRnti(21);
+        ue2Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue2Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue2Phy->SetMobility(ue2Mob);
+        ue2Phy->SetTxChannel(ulChannel);
+
+        auto ue2bPhy = CreateObject<NbIotUePhy>();
+        ue2bPhy->SetCellId(2);
+        ue2bPhy->SetImsi(3);
+        ue2bPhy->SetRnti(ue2bRnti);
+        ue2bPhy->SetRaRnti(22);
+        ue2bPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue2bPhy->SetTxPowerDbm(ueTxPowerDbm);
+        ue2bPhy->SetMobility(ue2bMob);
+        ue2bPhy->SetTxChannel(ulChannel);
+
+        cleanup.Track(enb1Phy);
+        cleanup.Track(ue1Phy);
+        cleanup.Track(ue2Phy);
+        cleanup.Track(ue2bPhy);
+        cleanup.Track(ulChannel);
+
+        enb1Phy->StartOperation();
+
+        const NbIotDci dci1Full =
+            MakeUlF1Dci(ue1Rnti, 13, 3, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1); // 4 ms, 12 tones
+        const NbIotDci dci2Full =
+            MakeUlF1Dci(ue2Rnti, 0, 3, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1); // 4 ms, 12 tones
+        const NbIotDci dci1Half = MakeUlF1Dci(ue1Rnti, 13, 1, 6, 0, 1);     // 4 ms, tones 0..5
+        const NbIotDci dci2Half = MakeUlF1Dci(ue2Rnti, 0, 1, 6, 6, 1);      // 4 ms, tones 6..11
+
+        size_t rxCountAfter1A = 99;
+        uint32_t f1After1A = 99;
+        uint32_t f2After1A = 99;
+        uint32_t nprachAfter1A = 99;
+        uint32_t harqUpdatesAfter1A = 99;
+        uint64_t collCountAfter1A = 99;
+        uint32_t collTraceAfter1A = 99;
+
+        // Phase 1A (t=10..40 ms): Cell 2 UL bursts alone (NPUSCH_F1, NPUSCH_F2, and colliding
+        // cell-2 NPRACH) must never leak into cell 1 decoding, traces, HARQ, or collision counts.
+        Simulator::Schedule(MilliSeconds(10), [&]() {
+            ue2Phy->SendNpuschF1(dci2Full, Create<Packet>(16));
+        });
+        Simulator::Schedule(MilliSeconds(20), [&]() {
+            ue2Phy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_15_KHZ, 0);
+        });
+        Simulator::Schedule(MilliSeconds(30), [&]() {
+            ue2Phy->SendNprachPreamble(5,
+                                       NbIotCoverageLevel::CE0,
+                                       NbIotNprachFormat::NPRACH_FORMAT_0,
+                                       1,
+                                       1);
+            ue2bPhy->SendNprachPreamble(5,
+                                        NbIotCoverageLevel::CE0,
+                                        NbIotNprachFormat::NPRACH_FORMAT_0,
+                                        1,
+                                        1);
+        });
+        Simulator::Schedule(MilliSeconds(45), [&]() {
+            rxCountAfter1A = enbRxObs.records.size();
+            f1After1A = f1Obs.totalCount;
+            f2After1A = f2Obs.totalCount;
+            nprachAfter1A = nprachObs.count;
+            harqUpdatesAfter1A = harqSpy.updateCount;
+            collCountAfter1A = enb1Phy->GetNprachCollisionCount();
+            collTraceAfter1A = collObs.count;
+        });
+
+        // Phase 1B (t=50 ms): Co-channel inter-cell UL NPUSCH_F1 at equal RX power (100% overlap).
+        Simulator::Schedule(MilliSeconds(50), [&]() {
+            ue1Phy->SendNpuschF1(dci1Full, Create<Packet>(16));
+            ue2Phy->SendNpuschF1(dci2Full, Create<Packet>(16));
+        });
+
+        // Phase 1C (t=70 ms): Co-channel inter-cell UL NPUSCH_F2 (+15 dB stronger cell 2 on tone 0).
+        Simulator::Schedule(MilliSeconds(68), [&]() {
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb - 15.0, true);
+        });
+        Simulator::Schedule(MilliSeconds(70), [&]() {
+            ue1Phy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_15_KHZ, 0);
+            ue2Phy->SendNpuschF2(0, true, 1, NbIotSubcarrierSpacing::SCS_15_KHZ, 0);
+        });
+
+        // Phase 1D (t=90 ms): Inter-cell NPRACH Format 0 with -30 dB weak neighbor on same tone 0
+        // -> must apply inter-cell SINR (+29.18 dB) without false intra-cell collision drop.
+        Simulator::Schedule(MilliSeconds(88), [&]() {
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb + 30.0, true);
+        });
+        Simulator::Schedule(MilliSeconds(90), [&]() {
+            ue1Phy->SendNprachPreamble(0,
+                                       NbIotCoverageLevel::CE0,
+                                       NbIotNprachFormat::NPRACH_FORMAT_0,
+                                       1,
+                                       2);
+            ue2Phy->SendNprachPreamble(0,
+                                       NbIotCoverageLevel::CE0,
+                                       NbIotNprachFormat::NPRACH_FORMAT_0,
+                                       1,
+                                       2);
+        });
+
+        // Phase 1E (t=115 ms): Inter-cell NPRACH Format 0 with +15 dB strong neighbor on tone 0
+        // -> must fail via inter-cell SINR (-15.0 dB), not via intra-cell collision drop.
+        Simulator::Schedule(MilliSeconds(113), [&]() {
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb - 15.0, true);
+        });
+        Simulator::Schedule(MilliSeconds(115), [&]() {
+            ue1Phy->SendNprachPreamble(0,
+                                       NbIotCoverageLevel::CE0,
+                                       NbIotNprachFormat::NPRACH_FORMAT_0,
+                                       1,
+                                       3);
+            ue2Phy->SendNprachPreamble(0,
+                                       NbIotCoverageLevel::CE0,
+                                       NbIotNprachFormat::NPRACH_FORMAT_0,
+                                       1,
+                                       3);
+        });
+
+        // Phase 1F (t=140 ms): Frequency-orthogonal inter-cell UL (cell 1 tones 0..5 vs +20 dB
+        // strong cell 2 tones 6..11) -> zero interference (+23.01 dB 6-tone SNR).
+        Simulator::Schedule(MilliSeconds(138), [&]() {
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb - 20.0, true);
+        });
+        Simulator::Schedule(MilliSeconds(140), [&]() {
+            ue1Phy->SendNpuschF1(dci1Half, Create<Packet>(16));
+            ue2Phy->SendNpuschF1(dci2Half, Create<Packet>(16));
+        });
+
+        Simulator::Stop(MilliSeconds(165));
+        Simulator::Run();
+
+        // Phase 1A isolation assertions.
+        NS_TEST_EXPECT_MSG_EQ(rxCountAfter1A,
+                              0u,
+                              "Non-serving cell 2 UL bursts must not emit cell 1 RxTrace records");
+        NS_TEST_EXPECT_MSG_EQ(f1After1A,
+                              0u,
+                              "Non-serving cell 2 NPUSCH_F1 must not invoke cell 1 F1 callback");
+        NS_TEST_EXPECT_MSG_EQ(f2After1A,
+                              0u,
+                              "Non-serving cell 2 NPUSCH_F2 must not invoke cell 1 F2 callback");
+        NS_TEST_EXPECT_MSG_EQ(nprachAfter1A,
+                              0u,
+                              "Non-serving cell 2 NPRACH must not invoke cell 1 NPRACH callback");
+        NS_TEST_EXPECT_MSG_EQ(harqUpdatesAfter1A,
+                              0u,
+                              "Non-serving cell 2 UL bursts must not update cell 1 UL HARQ state");
+        NS_TEST_EXPECT_MSG_EQ(collCountAfter1A,
+                              0u,
+                              "Non-serving cell 2 colliding NPRACH must not increment cell 1 "
+                              "NPRACH collision counter");
+        NS_TEST_EXPECT_MSG_EQ(collTraceAfter1A,
+                              0u,
+                              "Non-serving cell 2 colliding NPRACH must not fire cell 1 "
+                              "NprachCollision trace");
+
+        // Serving-cell records for Phases 1B, 1C, 1D, 1E, 1F (exact count = 5).
+        NS_TEST_ASSERT_MSG_EQ(enbRxObs.records.size(),
+                              5u,
+                              "Cell 1 eNB must trace exactly the 5 serving-cell UL bursts "
+                              "(never neighbor cell 2 bursts)");
+
+        const double expected1BSinrDb =
+            NbIotSpec::LinearToDb(1.0 / (1.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double snr1Tone15kDb = targetSnrDb + 10.0 * std::log10(12.0);
+        const double expected1CSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (NbIotSpec::DbToLinear(15.0) + NbIotSpec::DbToLinear(-snr1Tone15kDb)));
+        const double snr1Tone3_75kDb = targetSnrDb + 10.0 * std::log10(48.0);
+        const double expected1DSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (NbIotSpec::DbToLinear(-30.0) + NbIotSpec::DbToLinear(-snr1Tone3_75kDb)));
+        const double expected1ESinrDb = NbIotSpec::LinearToDb(
+            1.0 / (NbIotSpec::DbToLinear(15.0) + NbIotSpec::DbToLinear(-snr1Tone3_75kDb)));
+        const double expected1FSinrDb = targetSnrDb + 10.0 * std::log10(2.0);
+
+        // Phase 1B: Equal-power inter-cell UL NPUSCH_F1 -> ~-0.04 dB, fails MCS 13.
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[0].channelType,
+                              NbIotChannelType::NPUSCH_F1,
+                              "Record 0 must be Phase 1B NPUSCH_F1");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[0].rnti, ue1Rnti, "Record 0 must belong to UE1");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[0].success,
+                              false,
+                              "Equal-power inter-cell UL NPUSCH_F1 interference must fail MCS 13");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            enbRxObs.records[0].combinedSinrDb,
+            expected1BSinrDb,
+            0.1,
+            "Cell 1 eNB must include neighbor cell 2 UL NPUSCH_F1 co-channel interference");
+
+        // Phase 1C: +15 dB inter-cell UL NPUSCH_F2 -> ~-15.00 dB, fails.
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[1].channelType,
+                              NbIotChannelType::NPUSCH_F2,
+                              "Record 1 must be Phase 1C NPUSCH_F2");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[1].success,
+                              false,
+                              "+15 dB inter-cell UL interference must fail NPUSCH_F2");
+        NS_TEST_EXPECT_MSG_EQ_TOL(enbRxObs.records[1].combinedSinrDb,
+                                  expected1CSinrDb,
+                                  0.15,
+                                  "Inter-cell UL interference must degrade NPUSCH_F2 SINR");
+
+        // Phase 1D: -30 dB weak inter-cell NPRACH on same tone -> +29.18 dB, succeeds, 0 collisions.
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[2].channelType,
+                              NbIotChannelType::NPRACH,
+                              "Record 2 must be Phase 1D NPRACH");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[2].success,
+                              true,
+                              "Weak (-30 dB) neighbor-cell NPRACH must not trigger false "
+                              "intra-cell collision drop");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            enbRxObs.records[2].combinedSinrDb,
+            expected1DSinrDb,
+            0.15,
+            "Weak neighbor-cell NPRACH must degrade serving NPRACH SINR via RF interference "
+            "only (+29.18 dB)");
+
+        // Phase 1E: +15 dB strong inter-cell NPRACH on same tone -> -15.00 dB, fails via SINR.
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[3].channelType,
+                              NbIotChannelType::NPRACH,
+                              "Record 3 must be Phase 1E NPRACH");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[3].success,
+                              false,
+                              "Strong (+15 dB) neighbor-cell NPRACH interference must fail "
+                              "serving NPRACH");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            enbRxObs.records[3].combinedSinrDb,
+            expected1ESinrDb,
+            0.15,
+            "Strong neighbor-cell NPRACH must fail via inter-cell SINR (-15.0 dB), not -100 dB "
+            "intra-cell collision drop");
+
+        // Phase 1F: Orthogonal subcarriers (tones 0..5 vs 6..11) -> zero inter-cell interference.
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[4].channelType,
+                              NbIotChannelType::NPUSCH_F1,
+                              "Record 4 must be Phase 1F orthogonal NPUSCH_F1");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[4].success,
+                              true,
+                              "Frequency-orthogonal neighbor UL must not degrade serving UL");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            enbRxObs.records[4].combinedSinrDb,
+            expected1FSinrDb,
+            0.1,
+            "Orthogonal neighbor UL subcarriers must produce zero interference (+23.01 dB)");
+
+        NS_TEST_EXPECT_MSG_EQ(f1Obs.totalCount, 2u, "Exactly 2 serving NPUSCH_F1 callbacks");
+        NS_TEST_EXPECT_MSG_EQ(f1Obs.successCount, 1u, "Only orthogonal Phase 1F NPUSCH_F1 decodes");
+        NS_TEST_EXPECT_MSG_EQ(f2Obs.totalCount, 1u, "Exactly 1 serving NPUSCH_F2 callback");
+        NS_TEST_EXPECT_MSG_EQ(f2Obs.successCount, 0u, "Interfered NPUSCH_F2 must fail");
+        NS_TEST_EXPECT_MSG_EQ(nprachObs.count, 1u, "Only weak-interferer Phase 1D NPRACH detects");
+        NS_TEST_EXPECT_MSG_EQ(enb1Phy->GetNprachCollisionCount(),
+                              0u,
+                              "Inter-cell NPRACH must never increment intra-cell collision count");
+        NS_TEST_EXPECT_MSG_EQ(collObs.count,
+                              0u,
+                              "Inter-cell NPRACH must never fire intra-cell NprachCollision trace");
+    }
+
+    /**
+     * @brief Sub-bug 2: Verify time-weighted overlap interference integration on both DL
+     * (NbIotUePhy) and UL (NbIotEnbPhy) across interior, leading, trailing, multi-interferer
+     * overlapping, back-to-back zero-overlap, and full 100% overlap topologies.
+     */
+    void VerifyTimeWeightedOverlapIntegrationDlAndUl()
+    {
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxPowerDbm = 43.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        constexpr double targetSnrDb = 20.0;
+
+        auto expectedSinrDb = [&](double overlapFraction) {
+            return NbIotSpec::LinearToDb(
+                1.0 / (overlapFraction + NbIotSpec::DbToLinear(-targetSnrDb)));
+        };
+
+        // Part A: Downlink time-weighted overlap integration at NbIotUePhy.
+        {
+            PhyRxTraceObserver ueRxObs;
+            DlNpdschObserver npdschObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr uint16_t ue1Rnti = 1001;
+            const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+            auto enb1Node = CreateObject<Node>();
+            auto enb2Node = CreateObject<Node>();
+            auto enb3Node = CreateObject<Node>();
+            auto ue1Node = CreateObject<Node>();
+
+            // All 3 eNBs exactly 300 m from UE1 -> identical 1.000 us propagation delay.
+            auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto enb2Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto enb3Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+            enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+            enb2Mob->SetPosition(Vector(600.0, 0.0, 0.0));
+            enb3Mob->SetPosition(Vector(300.0, 300.0, 0.0));
+            enb1Node->AggregateObject(enb1Mob);
+            enb2Node->AggregateObject(enb2Mob);
+            enb3Node->AggregateObject(enb3Mob);
+            ue1Node->AggregateObject(ue1Mob);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetLoss(enb1Mob, ue1Mob, dlLossDb, true);
+            dlLoss->SetLoss(enb2Mob, ue1Mob, dlLossDb, true);
+            dlLoss->SetLoss(enb3Mob, ue1Mob, dlLossDb, true);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enb1Phy = CreateObject<NbIotEnbPhy>();
+            enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb1Phy->SetCellId(1);
+            enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb1Phy->SetMobility(enb1Mob);
+            enb1Phy->SetTxChannel(dlChannel);
+
+            auto enb2Phy = CreateObject<NbIotEnbPhy>();
+            enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb2Phy->SetCellId(2);
+            enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb2Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb2Phy->SetMobility(enb2Mob);
+            enb2Phy->SetTxChannel(dlChannel);
+
+            auto enb3Phy = CreateObject<NbIotEnbPhy>();
+            enb3Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb3Phy->SetCellId(3);
+            enb3Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb3Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb3Phy->SetMobility(enb3Mob);
+            enb3Phy->SetTxChannel(dlChannel);
+
+            auto ue1Phy = CreateObject<NbIotUePhy>();
+            ue1Phy->SetCellId(1);
+            ue1Phy->SetImsi(1);
+            ue1Phy->SetRnti(ue1Rnti);
+            ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            ue1Phy->SetNoiseFigureDb(ueNfDb);
+            ue1Phy->SetMobility(ue1Mob);
+            ue1Phy->SetChannel(dlChannel);
+            ue1Phy->GetErrorModel()->AssignStreams(702);
+            ue1Phy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+            ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                               MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(enb2Phy);
+            cleanup.Track(enb3Phy);
+            cleanup.Track(ue1Phy);
+            cleanup.Track(dlChannel);
+
+            ue1Phy->StartOperation();
+
+            // Helper to schedule paired scheduling NPDCCH [t-6, t-4] + 10 ms MCS 10 NPDSCH [t, t+10].
+            auto scheduleServingDl = [&](uint64_t tMs, bool ndi) {
+                NbIotDci dci = MakeDlDci(ue1Rnti, 10, 7, 1, 0, ndi);
+                Simulator::Schedule(MilliSeconds(tMs - 6),
+                                    &NbIotEnbPhy::SendNpdcch,
+                                    enb1Phy,
+                                    dci,
+                                    static_cast<uint16_t>(2));
+                Simulator::Schedule(MilliSeconds(tMs),
+                                    &NbIotEnbPhy::SendNpdsch,
+                                    enb1Phy,
+                                    dci,
+                                    Create<Packet>(32));
+            };
+            auto scheduleInterfDl = [&](Ptr<NbIotEnbPhy> srcEnb,
+                                        uint16_t rnti,
+                                        uint64_t tMs,
+                                        uint8_t iSf) {
+                NbIotDci interfDci = MakeDlDci(rnti, 0, iSf, 1, 0, true);
+                Simulator::Schedule(MilliSeconds(tMs),
+                                    &NbIotEnbPhy::SendNpdsch,
+                                    srcEnb,
+                                    interfDci,
+                                    nullptr);
+            };
+
+            // DL-1 (t=20..30 ms): Interior 10% overlap (enb2 1 ms [24..25]).
+            scheduleServingDl(20, true);
+            scheduleInterfDl(enb2Phy, 2001, 24, 0); // iSf=0 -> 1 ms
+
+            // DL-2 (t=60..70 ms): Leading 20% overlap (enb2 5 ms [57..62], after NPDCCH [54..56]).
+            scheduleServingDl(60, false);
+            scheduleInterfDl(enb2Phy, 2001, 57, 4); // iSf=4 -> 5 ms
+
+            // DL-3 (t=100..110 ms): Trailing 30% overlap (enb2 5 ms [107..112]).
+            scheduleServingDl(100, true);
+            scheduleInterfDl(enb2Phy, 2001, 107, 4); // iSf=4 -> 5 ms
+
+            // DL-4 (t=140..150 ms): Two overlapping neighbor interferers:
+            // enb2 3 ms [142..145] (30%) + enb3 2 ms [144..146] (20%) -> total 50% (peak was 200%).
+            scheduleServingDl(140, false);
+            scheduleInterfDl(enb2Phy, 2001, 142, 2); // iSf=2 -> 3 ms
+            scheduleInterfDl(enb3Phy, 3001, 144, 1); // iSf=1 -> 2 ms
+
+            // DL-5 (t=180..190 ms): Back-to-back zero-overlap boundaries [178..180] and [190..192].
+            scheduleServingDl(180, true);
+            scheduleInterfDl(enb2Phy, 2001, 178, 1); // ends at exact target start 180 ms
+            scheduleInterfDl(enb3Phy, 3001, 190, 1); // starts at exact target end 190 ms
+
+            // DL-6 (t=220..230 ms): Full 100% overlap (enb2 10 ms [220..230]).
+            scheduleServingDl(220, false);
+            scheduleInterfDl(enb2Phy, 2001, 220, 7); // iSf=7 -> 10 ms
+
+            Simulator::Stop(MilliSeconds(250));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> dlNpdsch;
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (rec.rnti == ue1Rnti && rec.channelType == NbIotChannelType::NPDSCH)
+                {
+                    dlNpdsch.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(dlNpdsch.size(),
+                                  6u,
+                                  "UE1 must trace all 6 DL NPDSCH overlap test bursts");
+
+            // DL-1: Interior 10% -> +9.59 dB (MCS 10 sinr50=+4.6 dB succeeds vs peak -0.04 dB fail).
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlNpdsch[0].combinedSinrDb,
+                                      expectedSinrDb(0.10),
+                                      0.1,
+                                      "DL interior 10% overlap must yield +9.59 dB");
+            NS_TEST_EXPECT_MSG_EQ(dlNpdsch[0].success,
+                                  true,
+                                  "DL 10% interior overlap must decode MCS 10 cleanly");
+
+            // DL-2: Leading 20% -> +6.78 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlNpdsch[1].combinedSinrDb,
+                                      expectedSinrDb(0.20),
+                                      0.1,
+                                      "DL leading 20% overlap must yield +6.78 dB");
+
+            // DL-3: Trailing 30% -> +5.09 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlNpdsch[2].combinedSinrDb,
+                                      expectedSinrDb(0.30),
+                                      0.1,
+                                      "DL trailing 30% overlap must yield +5.09 dB");
+
+            // DL-4: Two overlapping interferers (30% + 20% = 50% integrated) -> +2.92 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                dlNpdsch[3].combinedSinrDb,
+                expectedSinrDb(0.50),
+                0.1,
+                "DL two overlapping interferers (30% + 20%) must integrate to 50% (+2.92 dB), "
+                "not 200% peak (-3.03 dB)");
+
+            // DL-5: Back-to-back zero overlap -> +20.00 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlNpdsch[4].combinedSinrDb,
+                                      expectedSinrDb(0.0),
+                                      0.1,
+                                      "DL back-to-back adjacent bursts must have zero overlap "
+                                      "interference (+20.0 dB)");
+            NS_TEST_EXPECT_MSG_EQ(dlNpdsch[4].success,
+                                  true,
+                                  "DL back-to-back zero-overlap NPDSCH must decode cleanly");
+
+            // DL-6: Full 100% overlap -> -0.04 dB, fails MCS 10.
+            NS_TEST_EXPECT_MSG_EQ_TOL(dlNpdsch[5].combinedSinrDb,
+                                      expectedSinrDb(1.0),
+                                      0.1,
+                                      "DL 100% overlap must match full interference (-0.04 dB)");
+            NS_TEST_EXPECT_MSG_EQ(dlNpdsch[5].success,
+                                  false,
+                                  "DL 100% equal-power overlap must fail MCS 10");
+        }
+
+        // Part B: Uplink time-weighted overlap integration at NbIotEnbPhy (including inter-cell).
+        {
+            PhyRxTraceObserver enbRxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr uint16_t ue1Rnti = 1001;
+            constexpr uint16_t ue1bRnti = 1002;
+            constexpr uint16_t ue2Rnti = 2001;
+            const double ulNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
+
+            auto enb1Node = CreateObject<Node>();
+            auto ue1Node = CreateObject<Node>();
+            auto ue1bNode = CreateObject<Node>();
+            auto ue2Node = CreateObject<Node>();
+
+            // All 3 UEs exactly 300 m from eNB1 -> identical 1.000 us propagation delay.
+            auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue1bMob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue2Mob = CreateObject<ConstantPositionMobilityModel>();
+            enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+            ue1bMob->SetPosition(Vector(0.0, 300.0, 0.0));
+            ue2Mob->SetPosition(Vector(-300.0, 0.0, 0.0));
+            enb1Node->AggregateObject(enb1Mob);
+            ue1Node->AggregateObject(ue1Mob);
+            ue1bNode->AggregateObject(ue1bMob);
+            ue2Node->AggregateObject(ue2Mob);
+
+            auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            ulLoss->SetLoss(ue1Mob, enb1Mob, ulLossDb, true);
+            ulLoss->SetLoss(ue1bMob, enb1Mob, ulLossDb, true);
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb, true);
+            ulChannel->SetPropagationDelayModel(ulDelay);
+            ulChannel->AddPropagationLossModel(ulLoss);
+
+            auto enb1Phy = CreateObject<NbIotEnbPhy>();
+            enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb1Phy->SetCellId(1);
+            enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            enb1Phy->SetNoiseFigureDb(enbNfDb);
+            enb1Phy->SetMobility(enb1Mob);
+            enb1Phy->SetChannel(ulChannel);
+            enb1Phy->GetErrorModel()->AssignStreams(703);
+            enb1Phy->TraceConnectWithoutContext("RxTrace",
+                                                MakeCallback(&PhyRxTraceObserver::OnRx, &enbRxObs));
+
+            auto ue1Phy = CreateObject<NbIotUePhy>();
+            ue1Phy->SetCellId(1);
+            ue1Phy->SetImsi(1);
+            ue1Phy->SetRnti(ue1Rnti);
+            ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+            ue1Phy->SetMobility(ue1Mob);
+            ue1Phy->SetTxChannel(ulChannel);
+
+            auto ue1bPhy = CreateObject<NbIotUePhy>();
+            ue1bPhy->SetCellId(1);
+            ue1bPhy->SetImsi(2);
+            ue1bPhy->SetRnti(ue1bRnti);
+            ue1bPhy->SetUlCenterFrequencyHz(ulFreqHz);
+            ue1bPhy->SetTxPowerDbm(ueTxPowerDbm);
+            ue1bPhy->SetMobility(ue1bMob);
+            ue1bPhy->SetTxChannel(ulChannel);
+
+            auto ue2Phy = CreateObject<NbIotUePhy>();
+            ue2Phy->SetCellId(2);
+            ue2Phy->SetImsi(3);
+            ue2Phy->SetRnti(ue2Rnti);
+            ue2Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            ue2Phy->SetTxPowerDbm(ueTxPowerDbm);
+            ue2Phy->SetMobility(ue2Mob);
+            ue2Phy->SetTxChannel(ulChannel);
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(ue1Phy);
+            cleanup.Track(ue1bPhy);
+            cleanup.Track(ue2Phy);
+            cleanup.Track(ulChannel);
+
+            enb1Phy->StartOperation();
+
+            auto scheduleUl = [&](Ptr<NbIotUePhy> uePhy,
+                                  uint16_t rnti,
+                                  uint64_t tMs,
+                                  uint8_t mcs,
+                                  uint8_t iRu) {
+                NbIotDci dci =
+                    MakeUlF1Dci(rnti, mcs, iRu, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1);
+                Simulator::Schedule(MilliSeconds(tMs), [uePhy, dci]() {
+                    uePhy->SendNpuschF1(dci, Create<Packet>(16));
+                });
+            };
+
+            // UL-1 (t=20..30 ms): Interior 10% overlap from neighbor cell 2 UE2 [24..25].
+            scheduleUl(ue1Phy, ue1Rnti, 20, 10, 7); // 10 ms, MCS 10 (sinr50=+4.1 dB)
+            scheduleUl(ue2Phy, ue2Rnti, 24, 0, 0);  // 1 ms
+
+            // UL-2 (t=60..70 ms): Leading 20% overlap from neighbor cell 2 UE2 [57..62].
+            scheduleUl(ue1Phy, ue1Rnti, 60, 10, 7);
+            scheduleUl(ue2Phy, ue2Rnti, 57, 0, 4); // 5 ms
+
+            // UL-3 (t=100..110 ms): Trailing 30% overlap from neighbor cell 2 UE2 [107..112].
+            scheduleUl(ue1Phy, ue1Rnti, 100, 10, 7);
+            scheduleUl(ue2Phy, ue2Rnti, 107, 0, 4); // 5 ms
+
+            // UL-4 (t=140..150 ms): Two overlapping interferers (cell 2 UE2 [142..145] 30% +
+            // intra-cell UE1b [144..146] 20%) -> total 50% (peak was 200%).
+            scheduleUl(ue1Phy, ue1Rnti, 140, 10, 7);
+            scheduleUl(ue2Phy, ue2Rnti, 142, 0, 2);  // 3 ms
+            scheduleUl(ue1bPhy, ue1bRnti, 144, 0, 1); // 2 ms
+
+            // UL-5 (t=180..190 ms): Back-to-back zero-overlap boundaries [178..180] and [190..192].
+            scheduleUl(ue1Phy, ue1Rnti, 180, 10, 7);
+            scheduleUl(ue2Phy, ue2Rnti, 178, 0, 1);  // ends at 180 ms
+            scheduleUl(ue1bPhy, ue1bRnti, 190, 0, 1); // starts at 190 ms
+
+            // UL-6 (t=220..230 ms): Full 100% overlap from neighbor cell 2 UE2 [220..230].
+            scheduleUl(ue1Phy, ue1Rnti, 220, 10, 7);
+            scheduleUl(ue2Phy, ue2Rnti, 220, 0, 7); // 10 ms
+
+            Simulator::Stop(MilliSeconds(250));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> ue1Ul;
+            for (const auto& rec : enbRxObs.records)
+            {
+                if (rec.rnti == ue1Rnti && rec.channelType == NbIotChannelType::NPUSCH_F1)
+                {
+                    ue1Ul.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(ue1Ul.size(),
+                                  6u,
+                                  "eNB1 must trace all 6 UE1 UL NPUSCH_F1 overlap test bursts");
+
+            // UL-1: Interior 10% -> +9.59 dB, succeeds MCS 10.
+            NS_TEST_EXPECT_MSG_EQ_TOL(ue1Ul[0].combinedSinrDb,
+                                      expectedSinrDb(0.10),
+                                      0.1,
+                                      "UL interior 10% inter-cell overlap must yield +9.59 dB");
+            NS_TEST_EXPECT_MSG_EQ(ue1Ul[0].success,
+                                  true,
+                                  "UL 10% interior overlap must decode MCS 10 cleanly");
+
+            // UL-2: Leading 20% -> +6.78 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(ue1Ul[1].combinedSinrDb,
+                                      expectedSinrDb(0.20),
+                                      0.1,
+                                      "UL leading 20% inter-cell overlap must yield +6.78 dB");
+
+            // UL-3: Trailing 30% -> +5.09 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(ue1Ul[2].combinedSinrDb,
+                                      expectedSinrDb(0.30),
+                                      0.1,
+                                      "UL trailing 30% inter-cell overlap must yield +5.09 dB");
+
+            // UL-4: Two overlapping interferers (30% + 20% = 50% integrated) -> +2.92 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Ul[3].combinedSinrDb,
+                expectedSinrDb(0.50),
+                0.1,
+                "UL two overlapping interferers (30% + 20%) must integrate to 50% (+2.92 dB), "
+                "not 200% peak (-3.03 dB)");
+
+            // UL-5: Back-to-back zero overlap -> +20.00 dB.
+            NS_TEST_EXPECT_MSG_EQ_TOL(ue1Ul[4].combinedSinrDb,
+                                      expectedSinrDb(0.0),
+                                      0.1,
+                                      "UL back-to-back adjacent bursts must have zero overlap "
+                                      "interference (+20.0 dB)");
+            NS_TEST_EXPECT_MSG_EQ(ue1Ul[4].success,
+                                  true,
+                                  "UL back-to-back zero-overlap NPUSCH_F1 must decode cleanly");
+
+            // UL-6: Full 100% overlap -> -0.04 dB, fails MCS 10.
+            NS_TEST_EXPECT_MSG_EQ_TOL(ue1Ul[5].combinedSinrDb,
+                                      expectedSinrDb(1.0),
+                                      0.1,
+                                      "UL 100% inter-cell overlap must yield -0.04 dB");
+            NS_TEST_EXPECT_MSG_EQ(ue1Ul[5].success,
+                                  false,
+                                  "UL 100% equal-power overlap must fail MCS 10");
+        }
+    }
+
+    /**
+     * @brief Sub-bug 3: Verify NTN satellite spot-beam roll-off is applied to interfering signals
+     * on both UL (NbIotEnbPhy receiving beam roll-off toward inter-cell and intra-cell off-boresight
+     * UEs) and DL (NbIotUePhy receiving interfering neighbor beams' roll-off toward the UE).
+     */
+    void VerifyInterfererBeamRolloffUlAndDlNtn()
+    {
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxPowerDbm = 30.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        constexpr double targetSnrDb = 25.0;
+        constexpr double beam3dBWidthDeg = 10.0;
+
+        auto makeBeamNtn = [&](Ptr<MobilityModel> satMob, Ptr<MobilityModel> beamCenterMob) {
+            auto ntn = CreateObject<NbIotNtnModel>();
+            ntn->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntn->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntn->SetSatelliteMobility(satMob);
+            ntn->SetCarrierFrequencyHz(ulFreqHz);
+            ntn->SetMinElevationDeg(10.0);
+            ntn->SetGnssPreCompensationEnabled(true);
+            ntn->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntn->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntn->SetAttribute("Beam3dBWidthDeg", DoubleValue(beam3dBWidthDeg));
+            auto geo = DynamicCast<GeocentricConstantPositionMobilityModel>(beamCenterMob);
+            NS_ASSERT(geo);
+            ntn->SetBeamCenterEcef(geo->GetGeocentricPosition());
+            return ntn;
+        };
+
+        // Part A: UL interferer beam roll-off at NbIotEnbPhy (inter-cell parabolic, inter-cell
+        // sidelobe floor, and intra-cell off-boresight).
+        {
+            PhyRxTraceObserver enbRxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr uint16_t ue1Rnti = 1001;
+            constexpr uint16_t ue1OffRnti = 1002;
+            constexpr uint16_t ue2Rnti = 2001;
+            constexpr uint16_t ue3Rnti = 3001;
+
+            const double ulNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
+
+            auto satNode = CreateObject<Node>();
+            auto ue1Node = CreateObject<Node>();
+            auto ue2Node = CreateObject<Node>();
+            auto ue3Node = CreateObject<Node>();
+            auto ue1OffNode = CreateObject<Node>();
+
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto ue1Mob = NbIotHelper::InstallGroundGeocentricMobility(ue1Node, 0.0, 0.0, 0.0);
+            auto ue2Mob = NbIotHelper::InstallGroundGeocentricMobility(ue2Node, 0.0, 1.0, 0.0);
+            auto ue3Mob = NbIotHelper::InstallGroundGeocentricMobility(ue3Node, 0.0, 2.0, 0.0);
+            auto ue1OffMob =
+                NbIotHelper::InstallGroundGeocentricMobility(ue1OffNode, 0.0, 1.0, 0.0);
+
+            auto ntn1 = makeBeamNtn(satMob, ue1Mob);
+            auto ntn2 = makeBeamNtn(satMob, ue2Mob);
+            auto ntn3 = makeBeamNtn(satMob, ue3Mob);
+
+            const double rolloff1AtUe1 = ntn1->ComputeBeamRolloffDb(ue1Mob);
+            const double rolloff2AtUe2 = ntn2->ComputeBeamRolloffDb(ue2Mob);
+            const double rolloff3AtUe3 = ntn3->ComputeBeamRolloffDb(ue3Mob);
+            const double rolloff1AtUe2 = ntn1->ComputeBeamRolloffDb(ue2Mob);
+            const double rolloff1AtUe3 = ntn1->ComputeBeamRolloffDb(ue3Mob);
+
+            NS_TEST_ASSERT_MSG_EQ_TOL(rolloff1AtUe1, 0.0, 0.01, "UE1 at Beam 1 boresight");
+            NS_TEST_ASSERT_MSG_EQ_TOL(rolloff2AtUe2, 0.0, 0.01, "UE2 at Beam 2 boresight");
+            NS_TEST_ASSERT_MSG_EQ_TOL(rolloff3AtUe3, 0.0, 0.01, "UE3 at Beam 3 boresight");
+            NS_TEST_ASSERT_MSG_LT(rolloff1AtUe2, -10.0, "UE2 must lie >10 dB off Beam 1 boresight");
+            NS_TEST_ASSERT_MSG_GT(rolloff1AtUe2, -16.0, "UE2 must lie in parabolic roll-off zone");
+            NS_TEST_ASSERT_MSG_EQ_TOL(rolloff1AtUe3,
+                                      -25.0,
+                                      0.01,
+                                      "UE3 must sit at Beam 1 -25 dB sidelobe floor");
+
+            auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            ulLoss->SetLoss(ue1Mob, satMob, ulLossDb, true);
+            ulLoss->SetLoss(ue2Mob, satMob, ulLossDb, true);
+            ulLoss->SetLoss(ue3Mob, satMob, ulLossDb, true);
+            ulLoss->SetLoss(ue1OffMob, satMob, ulLossDb, true);
+            ulChannel->SetPropagationDelayModel(ulDelay);
+            ulChannel->AddPropagationLossModel(ulLoss);
+
+            auto enb1Phy = CreateObject<NbIotEnbPhy>();
+            enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb1Phy->SetCellId(1);
+            enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            enb1Phy->SetNoiseFigureDb(enbNfDb);
+            enb1Phy->SetMobility(satMob);
+            enb1Phy->SetNtnModel(ntn1);
+            enb1Phy->SetChannel(ulChannel);
+            enb1Phy->GetErrorModel()->AssignStreams(704);
+            enb1Phy->TraceConnectWithoutContext("RxTrace",
+                                                MakeCallback(&PhyRxTraceObserver::OnRx, &enbRxObs));
+
+            auto makeUlUe = [&](uint16_t cellId,
+                                uint64_t imsi,
+                                uint16_t rnti,
+                                Ptr<MobilityModel> mob,
+                                Ptr<NbIotNtnModel> ntn) {
+                auto ue = CreateObject<NbIotUePhy>();
+                ue->SetCellId(cellId);
+                ue->SetImsi(imsi);
+                ue->SetRnti(rnti);
+                ue->SetUlCenterFrequencyHz(ulFreqHz);
+                ue->SetTxPowerDbm(ueTxPowerDbm);
+                ue->SetMobility(mob);
+                ue->SetNtnModel(ntn);
+                ue->SetTxChannel(ulChannel);
+                return ue;
+            };
+
+            auto ue1Phy = makeUlUe(1, 1, ue1Rnti, ue1Mob, ntn1);
+            auto ue2Phy = makeUlUe(2, 2, ue2Rnti, ue2Mob, ntn2);
+            auto ue3Phy = makeUlUe(3, 3, ue3Rnti, ue3Mob, ntn3);
+            auto ue1OffPhy = makeUlUe(1, 4, ue1OffRnti, ue1OffMob, ntn1);
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(ue1Phy);
+            cleanup.Track(ue2Phy);
+            cleanup.Track(ue3Phy);
+            cleanup.Track(ue1OffPhy);
+            cleanup.Track(ntn1);
+            cleanup.Track(ntn2);
+            cleanup.Track(ntn3);
+            cleanup.Track(ulChannel);
+
+            enb1Phy->StartOperation();
+
+            // Target UE1: 10 ms (iRu=7, R=1, MCS 11 sinr50=+5.3 dB).
+            // Interferers: 12 ms (iRu=5 -> 6 ms, R=2 -> 12 ms) starting 1 ms earlier so they
+            // cover 100.0% of UE1's 10 ms arrival window despite 35..137 us slant-range offsets.
+            const NbIotDci ue1Dci =
+                MakeUlF1Dci(ue1Rnti, 11, 7, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1);
+            const NbIotDci ue2Dci =
+                MakeUlF1Dci(ue2Rnti, 0, 5, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 2);
+            const NbIotDci ue3Dci =
+                MakeUlF1Dci(ue3Rnti, 0, 5, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 2);
+            const NbIotDci ue1OffDci =
+                MakeUlF1Dci(ue1OffRnti, 11, 5, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 2);
+
+            // UL-Beam-1 (t=20..30 ms): Inter-cell UE2 (at Beam 2 boresight -> extraBeamGainDb=0,
+            // Beam 1 roll-off ~ -13.25 dB).
+            Simulator::Schedule(MilliSeconds(19), [&]() {
+                ue2Phy->SendNpuschF1(ue2Dci, Create<Packet>(16));
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                ue1Phy->SendNpuschF1(ue1Dci, Create<Packet>(16));
+            });
+
+            // UL-Beam-2 (t=60..70 ms): Inter-cell UE3 (Beam 1 sidelobe floor = -25.0 dB).
+            Simulator::Schedule(MilliSeconds(59), [&]() {
+                ue3Phy->SendNpuschF1(ue3Dci, Create<Packet>(16));
+            });
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                ue1Phy->SendNpuschF1(ue1Dci, Create<Packet>(16));
+            });
+
+            // UL-Beam-3 (t=100..110 ms): Intra-cell off-boresight UE1Off (~ -13.25 dB in Beam 1).
+            Simulator::Schedule(MilliSeconds(99), [&]() {
+                ue1OffPhy->SendNpuschF1(ue1OffDci, Create<Packet>(16));
+            });
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                ue1Phy->SendNpuschF1(ue1Dci, Create<Packet>(16));
+            });
+
+            Simulator::Stop(MilliSeconds(140));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> ue1Recs;
+            std::vector<PhyRxRecord> ue1OffRecs;
+            for (const auto& rec : enbRxObs.records)
+            {
+                if (rec.rnti == ue1Rnti)
+                {
+                    ue1Recs.push_back(rec);
+                }
+                else if (rec.rnti == ue1OffRnti)
+                {
+                    ue1OffRecs.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(ue1Recs.size(),
+                                  3u,
+                                  "eNB1 must trace all 3 UE1 UL beam roll-off bursts");
+            NS_TEST_ASSERT_MSG_EQ(ue1OffRecs.size(),
+                                  1u,
+                                  "eNB1 must trace the intra-cell UE1Off UL burst");
+
+            const double expectedParabolicSinrDb = NbIotSpec::LinearToDb(
+                1.0 / (NbIotSpec::DbToLinear(rolloff1AtUe2) + NbIotSpec::DbToLinear(-targetSnrDb)));
+            const double expectedFloorSinrDb = NbIotSpec::LinearToDb(
+                1.0 / (NbIotSpec::DbToLinear(rolloff1AtUe3) + NbIotSpec::DbToLinear(-targetSnrDb)));
+
+            // UL-Beam-1: Inter-cell UE2 attenuated by Beam 1 parabolic roll-off (~+12.97 dB).
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Recs[0].combinedSinrDb,
+                expectedParabolicSinrDb,
+                0.15,
+                "Cell 1 eNB must apply Beam 1 receiving roll-off to inter-cell UE2 UL interferer "
+                "(not 0 dB unattenuated and not UE2's own Beam 2 extraBeamGainDb=0 dB)");
+            NS_TEST_EXPECT_MSG_EQ(ue1Recs[0].success,
+                                  true,
+                                  "UE1 MCS 11 must decode cleanly once Beam 1 attenuates UE2");
+
+            // UL-Beam-2: Inter-cell UE3 attenuated by Beam 1 -25 dB sidelobe floor (+21.99 dB).
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Recs[1].combinedSinrDb,
+                expectedFloorSinrDb,
+                0.15,
+                "Cell 1 eNB must apply Beam 1 -25 dB sidelobe floor to inter-cell UE3 UL "
+                "interferer (+21.99 dB)");
+            NS_TEST_EXPECT_MSG_EQ(ue1Recs[1].success,
+                                  true,
+                                  "UE1 MCS 11 must decode cleanly against sidelobe-floor UE3");
+
+            // UL-Beam-3: Intra-cell off-boresight UE1Off attenuated by Beam 1 roll-off (~+12.97 dB).
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Recs[2].combinedSinrDb,
+                expectedParabolicSinrDb,
+                0.15,
+                "Cell 1 eNB must apply Beam 1 roll-off to intra-cell off-boresight UE1Off");
+            NS_TEST_EXPECT_MSG_EQ(ue1Recs[2].success,
+                                  true,
+                                  "UE1 MCS 11 must decode cleanly against off-boresight UE1Off");
+
+            // Symmetry check on UE1Off: desired signal attenuated by rolloff1AtUe2, interfered
+            // by boresight UE1 (0 dB roll-off) for 10 ms / 12 ms = 5/6 overlap, R=2 combining.
+            const double ue1OffSingleRepLin =
+                NbIotSpec::DbToLinear(rolloff1AtUe2) /
+                ((10.0 / 12.0) + NbIotSpec::DbToLinear(-targetSnrDb));
+            const double expectedUe1OffCombSinrDb =
+                NbIotSpec::LinearToDb(ue1OffSingleRepLin * std::pow(2.0, 0.90));
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1OffRecs[0].combinedSinrDb,
+                expectedUe1OffCombSinrDb,
+                0.15,
+                "Off-boresight UE1Off must see both its own Beam 1 roll-off and boresight UE1 "
+                "partial-overlap (10/12) interference");
+            NS_TEST_EXPECT_MSG_EQ(ue1OffRecs[0].success,
+                                  false,
+                                  "Off-boresight UE1Off MCS 11 must fail under boresight UE1");
+        }
+
+        // Part B: DL multi-beam interferer beam roll-off at NbIotUePhy (interfering neighbor
+        // beams' roll-off toward serving UE1: parabolic ~-13.25 dB and sidelobe floor -25.0 dB).
+        {
+            PhyRxTraceObserver ueRxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr uint16_t ue1Rnti = 1001;
+            const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+            auto satNode = CreateObject<Node>();
+            auto ue1Node = CreateObject<Node>();
+            auto beam2RefNode = CreateObject<Node>();
+            auto beam3RefNode = CreateObject<Node>();
+
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto ue1Mob = NbIotHelper::InstallGroundGeocentricMobility(ue1Node, 0.0, 0.0, 0.0);
+            auto beam2RefMob =
+                NbIotHelper::InstallGroundGeocentricMobility(beam2RefNode, 0.0, 1.0, 0.0);
+            auto beam3RefMob =
+                NbIotHelper::InstallGroundGeocentricMobility(beam3RefNode, 0.0, 2.0, 0.0);
+
+            auto ntn1 = makeBeamNtn(satMob, ue1Mob);
+            auto ntn2 = makeBeamNtn(satMob, beam2RefMob);
+            auto ntn3 = makeBeamNtn(satMob, beam3RefMob);
+            ntn1->SetCarrierFrequencyHz(dlFreqHz);
+            ntn2->SetCarrierFrequencyHz(dlFreqHz);
+            ntn3->SetCarrierFrequencyHz(dlFreqHz);
+
+            const double rolloff2AtUe1 = ntn2->ComputeBeamRolloffDb(ue1Mob);
+            const double rolloff3AtUe1 = ntn3->ComputeBeamRolloffDb(ue1Mob);
+            NS_TEST_ASSERT_MSG_LT(rolloff2AtUe1, -10.0, "UE1 must lie >10 dB off Beam 2 boresight");
+            NS_TEST_ASSERT_MSG_GT(rolloff2AtUe1, -16.0, "UE1 must lie in Beam 2 parabolic zone");
+            NS_TEST_ASSERT_MSG_EQ_TOL(rolloff3AtUe1,
+                                      -25.0,
+                                      0.01,
+                                      "UE1 must lie in Beam 3 -25 dB sidelobe floor");
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetLoss(satMob, ue1Mob, dlLossDb, true);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto makeDlEnb = [&](uint16_t cellId, Ptr<NbIotNtnModel> ntn) {
+                auto enb = CreateObject<NbIotEnbPhy>();
+                enb->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+                enb->SetCellId(cellId);
+                enb->SetDlCenterFrequencyHz(dlFreqHz);
+                enb->SetTxPowerDbm(enbTxPowerDbm);
+                enb->SetMobility(satMob);
+                enb->SetNtnModel(ntn);
+                enb->SetTxChannel(dlChannel);
+                return enb;
+            };
+
+            auto enb1Phy = makeDlEnb(1, ntn1);
+            auto enb2Phy = makeDlEnb(2, ntn2);
+            auto enb3Phy = makeDlEnb(3, ntn3);
+
+            auto ue1Phy = CreateObject<NbIotUePhy>();
+            ue1Phy->SetCellId(1);
+            ue1Phy->SetImsi(1);
+            ue1Phy->SetRnti(ue1Rnti);
+            ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            ue1Phy->SetNoiseFigureDb(ueNfDb);
+            ue1Phy->SetMobility(ue1Mob);
+            ue1Phy->SetNtnModel(ntn1);
+            ue1Phy->SetChannel(dlChannel);
+            ue1Phy->GetErrorModel()->AssignStreams(705);
+            ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                               MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(enb2Phy);
+            cleanup.Track(enb3Phy);
+            cleanup.Track(ue1Phy);
+            cleanup.Track(ntn1);
+            cleanup.Track(ntn2);
+            cleanup.Track(ntn3);
+            cleanup.Track(dlChannel);
+
+            ue1Phy->StartOperation();
+
+            const NbIotDci dlDci1 = MakeDlDci(ue1Rnti, 11, 7, 1, 0, true);  // 10 ms, MCS 11
+            const NbIotDci dlDci2 = MakeDlDci(ue1Rnti, 11, 7, 1, 0, false); // 10 ms, MCS 11
+            const NbIotDci interf2Dci = MakeDlDci(2001, 0, 5, 2, 0, true);  // 12 ms
+            const NbIotDci interf3Dci = MakeDlDci(3001, 0, 5, 2, 0, true);  // 12 ms
+
+            // DL-Beam-1 (t=20..30 ms): Neighbor Beam 2 interferer [19..31] (~ -13.25 dB at UE1).
+            Simulator::Schedule(MilliSeconds(14),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enb1Phy,
+                                dlDci1,
+                                static_cast<uint16_t>(2));
+            Simulator::Schedule(MilliSeconds(19),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb2Phy,
+                                interf2Dci,
+                                nullptr);
+            Simulator::Schedule(MilliSeconds(20),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb1Phy,
+                                dlDci1,
+                                Create<Packet>(32));
+
+            // DL-Beam-2 (t=60..70 ms): Neighbor Beam 3 interferer [59..71] (-25.0 dB at UE1).
+            Simulator::Schedule(MilliSeconds(54),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enb1Phy,
+                                dlDci2,
+                                static_cast<uint16_t>(2));
+            Simulator::Schedule(MilliSeconds(59),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb3Phy,
+                                interf3Dci,
+                                nullptr);
+            Simulator::Schedule(MilliSeconds(60),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb1Phy,
+                                dlDci2,
+                                Create<Packet>(32));
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> dlNpdsch;
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (rec.rnti == ue1Rnti && rec.channelType == NbIotChannelType::NPDSCH)
+                {
+                    dlNpdsch.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(dlNpdsch.size(),
+                                  2u,
+                                  "UE1 must trace both DL multi-beam interferer roll-off bursts");
+
+            const double expectedDlParabolicSinrDb = NbIotSpec::LinearToDb(
+                1.0 / (NbIotSpec::DbToLinear(rolloff2AtUe1) + NbIotSpec::DbToLinear(-targetSnrDb)));
+            const double expectedDlFloorSinrDb = NbIotSpec::LinearToDb(
+                1.0 / (NbIotSpec::DbToLinear(rolloff3AtUe1) + NbIotSpec::DbToLinear(-targetSnrDb)));
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                dlNpdsch[0].combinedSinrDb,
+                expectedDlParabolicSinrDb,
+                0.15,
+                "UE1 must apply neighbor Beam 2 parabolic roll-off to cell 2 DL interferer "
+                "(not 0 dB unattenuated)");
+            NS_TEST_EXPECT_MSG_EQ(dlNpdsch[0].success,
+                                  true,
+                                  "UE1 MCS 11 must decode cleanly once Beam 2 roll-off attenuates "
+                                  "cell 2 DL interferer");
+
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                dlNpdsch[1].combinedSinrDb,
+                expectedDlFloorSinrDb,
+                0.15,
+                "UE1 must apply neighbor Beam 3 -25 dB sidelobe floor to cell 3 DL interferer "
+                "(+21.99 dB)");
+            NS_TEST_EXPECT_MSG_EQ(dlNpdsch[1].success,
+                                  true,
+                                  "UE1 MCS 11 must decode cleanly against sidelobe-floor Beam 3");
+        }
+    }
+
+    /**
+     * @brief Joint interaction test verifying all three fixes simultaneously (inter-cell UL + 20%
+     * interior partial time overlap + NTN parabolic beam roll-off with +10 dB stronger interferer)
+     * on both UL and DL, separating the true 3GPP SINR (~+10.0 dB) by >= 6.8 dB from every
+     * partial or buggy subset.
+     */
+    void VerifyCombinedInterCellPartialOverlapAndBeamRolloff()
+    {
+        PhyRxTraceObserver enbRxObs;
+        PhyRxTraceObserver ueRxObs;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxPowerDbm = 30.0;
+        constexpr double ueTxPowerDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        constexpr double targetSnrDb = 25.0;
+        constexpr double interfererPreBeamBoostDb = 10.0;
+        constexpr uint16_t ue1Rnti = 1001;
+        constexpr uint16_t ue2Rnti = 2001;
+
+        const double ulNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                      10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
+        const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+        auto satNode = CreateObject<Node>();
+        auto ue1Node = CreateObject<Node>();
+        auto ue2Node = CreateObject<Node>();
+
+        auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+        auto ue1Mob = NbIotHelper::InstallGroundGeocentricMobility(ue1Node, 0.0, 0.0, 0.0);
+        auto ue2Mob = NbIotHelper::InstallGroundGeocentricMobility(ue2Node, 0.0, 1.0, 0.0);
+
+        auto makeNtn = [&](Ptr<MobilityModel> beamCenterMob, double freqHz) {
+            auto ntn = CreateObject<NbIotNtnModel>();
+            ntn->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntn->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntn->SetSatelliteMobility(satMob);
+            ntn->SetCarrierFrequencyHz(freqHz);
+            ntn->SetMinElevationDeg(10.0);
+            ntn->SetGnssPreCompensationEnabled(true);
+            ntn->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntn->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntn->SetAttribute("Beam3dBWidthDeg", DoubleValue(10.0));
+            auto geo = DynamicCast<GeocentricConstantPositionMobilityModel>(beamCenterMob);
+            NS_ASSERT(geo);
+            ntn->SetBeamCenterEcef(geo->GetGeocentricPosition());
+            return ntn;
+        };
+
+        auto ntn1 = makeNtn(ue1Mob, ulFreqHz);
+        auto ntn2 = makeNtn(ue2Mob, ulFreqHz);
+        const double ulInterfRolloffDb = ntn1->ComputeBeamRolloffDb(ue2Mob);
+        const double dlInterfRolloffDb = ntn2->ComputeBeamRolloffDb(ue1Mob);
+
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetLoss(ue1Mob, satMob, ulLossDb, true);
+        ulLoss->SetLoss(ue2Mob, satMob, ulLossDb - interfererPreBeamBoostDb, true);
+        ulChannel->SetPropagationDelayModel(ulDelay);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetLoss(satMob, ue1Mob, dlLossDb, true);
+        dlChannel->SetPropagationDelayModel(dlDelay);
+        dlChannel->AddPropagationLossModel(dlLoss);
+
+        auto enb1Phy = CreateObject<NbIotEnbPhy>();
+        enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb1Phy->SetCellId(1);
+        enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+        enb1Phy->SetNoiseFigureDb(enbNfDb);
+        enb1Phy->SetMobility(satMob);
+        enb1Phy->SetNtnModel(ntn1);
+        enb1Phy->SetChannel(ulChannel);
+        enb1Phy->SetTxChannel(dlChannel);
+        enb1Phy->GetErrorModel()->AssignStreams(706);
+        enb1Phy->TraceConnectWithoutContext("RxTrace",
+                                            MakeCallback(&PhyRxTraceObserver::OnRx, &enbRxObs));
+
+        auto enb2Phy = CreateObject<NbIotEnbPhy>();
+        enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enb2Phy->SetCellId(2);
+        enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        enb2Phy->SetTxPowerDbm(enbTxPowerDbm + interfererPreBeamBoostDb);
+        enb2Phy->SetMobility(satMob);
+        enb2Phy->SetNtnModel(ntn2);
+        enb2Phy->SetTxChannel(dlChannel);
+
+        auto ue1Phy = CreateObject<NbIotUePhy>();
+        ue1Phy->SetCellId(1);
+        ue1Phy->SetImsi(1);
+        ue1Phy->SetRnti(ue1Rnti);
+        ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+        ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue1Phy->SetNoiseFigureDb(ueNfDb);
+        ue1Phy->SetMobility(ue1Mob);
+        ue1Phy->SetNtnModel(ntn1);
+        ue1Phy->SetChannel(dlChannel);
+        ue1Phy->SetTxChannel(ulChannel);
+        ue1Phy->GetErrorModel()->AssignStreams(707);
+        ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                           MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+        auto ue2Phy = CreateObject<NbIotUePhy>();
+        ue2Phy->SetCellId(2);
+        ue2Phy->SetImsi(2);
+        ue2Phy->SetRnti(ue2Rnti);
+        ue2Phy->SetUlCenterFrequencyHz(ulFreqHz);
+        ue2Phy->SetTxPowerDbm(ueTxPowerDbm);
+        ue2Phy->SetMobility(ue2Mob);
+        ue2Phy->SetNtnModel(ntn2);
+        ue2Phy->SetTxChannel(ulChannel);
+
+        cleanup.Track(enb1Phy);
+        cleanup.Track(enb2Phy);
+        cleanup.Track(ue1Phy);
+        cleanup.Track(ue2Phy);
+        cleanup.Track(ntn1);
+        cleanup.Track(ntn2);
+        cleanup.Track(ulChannel);
+        cleanup.Track(dlChannel);
+
+        enb1Phy->StartOperation();
+        ue1Phy->StartOperation();
+
+        // Joint UL (t=40..50 ms, well after t=1..18 ms initial broadcast):
+        // UE1 sends 10 ms MCS 10 NPUSCH_F1; +10 dB stronger neighbor UE2 sends 2 ms interior burst
+        // at t=44 ms -> exact 20.0% overlap despite ~35 us slant-range offset.
+        const NbIotDci ulDci1 = MakeUlF1Dci(ue1Rnti, 10, 7, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1);
+        const NbIotDci ulDci2 = MakeUlF1Dci(ue2Rnti, 0, 1, NB_IOT_NUM_SUBCARRIERS_15KHZ, 0, 1);
+        Simulator::Schedule(MilliSeconds(40), [&]() {
+            ue1Phy->SendNpuschF1(ulDci1, Create<Packet>(16));
+        });
+        Simulator::Schedule(MilliSeconds(44), [&]() {
+            ue2Phy->SendNpuschF1(ulDci2, Create<Packet>(16));
+        });
+
+        // Joint DL (t=80..90 ms, well after UE1 HD-FDD TX ends at t=51 ms):
+        // eNB1 sends paired NPDCCH [74..76] + 10 ms MCS 10 NPDSCH [80..90]; +10 dB stronger Beam 2
+        // sends 2 ms interior burst [84..86] (20.0% overlap).
+        const NbIotDci dlDci1 = MakeDlDci(ue1Rnti, 10, 7, 1, 0, true);
+        const NbIotDci dlDci2 = MakeDlDci(ue2Rnti, 0, 1, 1, 0, true);
+        Simulator::Schedule(MilliSeconds(74),
+                            &NbIotEnbPhy::SendNpdcch,
+                            enb1Phy,
+                            dlDci1,
+                            static_cast<uint16_t>(2));
+        Simulator::Schedule(MilliSeconds(80),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb1Phy,
+                            dlDci1,
+                            Create<Packet>(32));
+        Simulator::Schedule(MilliSeconds(84),
+                            &NbIotEnbPhy::SendNpdsch,
+                            enb2Phy,
+                            dlDci2,
+                            nullptr);
+
+        Simulator::Stop(MilliSeconds(110));
+        Simulator::Run();
+
+        const double expectedJointUlSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (0.20 * NbIotSpec::DbToLinear(interfererPreBeamBoostDb + ulInterfRolloffDb) +
+                   NbIotSpec::DbToLinear(-targetSnrDb)));
+        const double expectedJointDlSinrDb = NbIotSpec::LinearToDb(
+            1.0 / (0.20 * NbIotSpec::DbToLinear(interfererPreBeamBoostDb + dlInterfRolloffDb) +
+                   NbIotSpec::DbToLinear(-targetSnrDb)));
+
+        NS_TEST_ASSERT_MSG_EQ(enbRxObs.records.size(),
+                              1u,
+                              "eNB1 must trace the single serving-cell joint UL burst");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            enbRxObs.records[0].combinedSinrDb,
+            expectedJointUlSinrDb,
+            0.15,
+            "Joint UL (inter-cell + 20% overlap + Beam 1 roll-off) must match exact ~+10.0 dB "
+            "3GPP SINR");
+        NS_TEST_EXPECT_MSG_EQ(enbRxObs.records[0].success,
+                              true,
+                              "Joint UL MCS 10 must decode cleanly once time-weighting and Beam 1 "
+                              "roll-off are applied");
+
+        std::vector<PhyRxRecord> dlNpdsch;
+        for (const auto& rec : ueRxObs.records)
+        {
+            if (rec.rnti == ue1Rnti && rec.channelType == NbIotChannelType::NPDSCH)
+            {
+                dlNpdsch.push_back(rec);
+            }
+        }
+        NS_TEST_ASSERT_MSG_EQ(dlNpdsch.size(),
+                              1u,
+                              "UE1 must trace the single serving-cell joint DL NPDSCH burst");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            dlNpdsch[0].combinedSinrDb,
+            expectedJointDlSinrDb,
+            0.15,
+            "Joint DL (inter-cell + 20% overlap + Beam 2 roll-off) must match exact ~+10.0 dB "
+            "3GPP SINR");
+        NS_TEST_EXPECT_MSG_EQ(dlNpdsch[0].success,
+                              true,
+                              "Joint DL MCS 10 must decode cleanly once time-weighting and Beam 2 "
+                              "roll-off are applied");
+    }
+
+    void DoRun() override
+    {
+        VerifyInterCellUlInterferenceAndServingCellIsolation();
+        VerifyTimeWeightedOverlapIntegrationDlAndUl();
+        VerifyInterfererBeamRolloffUlAndDlNtn();
+        VerifyCombinedInterCellPartialOverlapAndBeamRolloff();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for Rel-17 NB-IoT NTN geometry, timing, Doppler, and payload models.
  */
 class NbIotNtnModelTestSuite : public TestSuite
@@ -2985,6 +4573,8 @@ class NbIotNtnModelTestSuite : public TestSuite
         AddTestCase(new NbIotNtnLeoModelTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotNtnGeoModelTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotNtnDlAfcTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new NbIotInterCellUlTimeWeightedInterfAndBeamRolloffTestCase(),
+                    TestCase::Duration::QUICK);
         AddTestCase(new NbIotSib31NpdschAndDlSelfInterferenceTestCase(),
                     TestCase::Duration::QUICK);
     }
