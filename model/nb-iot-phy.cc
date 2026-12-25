@@ -24,6 +24,62 @@ namespace ns3
 
 NS_LOG_COMPONENT_DEFINE("NbIotPhy");
 
+namespace
+{
+
+/**
+ * @brief Return true if the given NB-IoT physical channel is a downlink channel.
+ *
+ * @param channelType Physical channel type.
+ * @return True for NPSS/NSSS, NPBCH, NPDCCH, or NPDSCH; false for UL channels.
+ */
+bool
+IsDlChannel(NbIotChannelType channelType)
+{
+    return channelType == NbIotChannelType::NPSS_NSSS ||
+           channelType == NbIotChannelType::NPBCH ||
+           channelType == NbIotChannelType::NPDCCH ||
+           channelType == NbIotChannelType::NPDSCH;
+}
+
+/**
+ * @brief Remove intervals whose end time is at or before cutoff.
+ *
+ * @param slots Interval vector to prune in place.
+ * @param cutoff Time threshold; slots with end <= cutoff are removed.
+ */
+void
+PruneExpiredSlots(std::vector<std::pair<Time, Time>>& slots, Time cutoff)
+{
+    slots.erase(std::remove_if(slots.begin(),
+                               slots.end(),
+                               [cutoff](const std::pair<Time, Time>& s) {
+                                   return s.second <= cutoff;
+                               }),
+                slots.end());
+}
+
+/**
+ * @brief Insert a [start, end) interval into a vector sorted by start time.
+ *
+ * @param slots Sorted interval vector.
+ * @param start Interval start time.
+ * @param end Interval end time.
+ */
+void
+InsertSortedSlot(std::vector<std::pair<Time, Time>>& slots, Time start, Time end)
+{
+    auto pos = std::lower_bound(slots.begin(),
+                                slots.end(),
+                                start,
+                                [](const std::pair<Time, Time>& s, Time t) {
+                                    return s.first < t;
+                                });
+    slots.insert(pos, {start, end});
+}
+
+} // namespace
+
 // ========================================================================= //
 // NbIotPhy
 // ========================================================================= //
@@ -368,15 +424,35 @@ NbIotPhy::MapSignalBandsToRxGrid(NbIotSubcarrierSpacing sigScs,
 double
 NbIotPhy::ComputeInterferenceWatts(const ActiveReception& target) const
 {
+    if (!target.params)
+    {
+        return 0.0;
+    }
+
     double interferenceW = 0.0;
     const uint8_t tStart = target.rxStartBand;
     const uint8_t tEnd = static_cast<uint8_t>(target.rxStartBand + target.rxNumBands);
+    const bool targetIsDl = IsDlChannel(target.params->channelType);
 
     for (const auto& other : m_activeRx)
     {
         if (other.rxId == target.rxId || !other.params || !other.params->psd)
         {
             continue;
+        }
+        // Within a single NB-IoT cell's 180 kHz DL carrier, physical channels
+        // (NPSS/NSSS, NPBCH, NPDCCH, NPDSCH) are orthogonally time/RE-multiplexed by
+        // the serving eNB and do not produce intra-cell DL self-interference
+        // (3GPP TS 36.211 Sec. 10.2). Inter-cell DL and intra-cell UL remain interferers.
+        if (targetIsDl && IsDlChannel(other.params->channelType))
+        {
+            const bool sameCell =
+                (target.params->cellId != 0 && other.params->cellId == target.params->cellId) ||
+                (target.params->txPhy && other.params->txPhy == target.params->txPhy);
+            if (sameCell)
+            {
+                continue;
+            }
         }
         const uint8_t oStart = other.rxStartBand;
         const uint8_t oEnd = static_cast<uint8_t>(other.rxStartBand + other.rxNumBands);
@@ -433,8 +509,10 @@ NbIotEnbPhy::GetTypeId()
             .SetGroupName("NbIot")
             .AddConstructor<NbIotEnbPhy>()
             .AddAttribute("BeaconPeriod",
-                          "Interval between periodic NPBCH/SIB31-NB broadcasts.",
-                          TimeValue(MilliSeconds(500)),
+                          "Interval between periodic NPBCH (MIB-NB) broadcasts "
+                          "(3GPP TS 36.211 Sec. 10.2.4 default 640 ms TTI; 0 disables periodic "
+                          "broadcasts).",
+                          TimeValue(MilliSeconds(640)),
                           MakeTimeAccessor(&NbIotEnbPhy::m_beaconPeriod),
                           MakeTimeChecker())
             .AddAttribute("NpbchRepetitions",
@@ -443,6 +521,13 @@ NbIotEnbPhy::GetTypeId()
                           "repetitions = 64 subframes).",
                           UintegerValue(64),
                           MakeUintegerAccessor(&NbIotEnbPhy::m_npbchRepetitions),
+                          MakeUintegerChecker<uint16_t>(1, 2048))
+            .AddAttribute("Sib31Repetitions",
+                          "Repetition factor for broadcast Rel-17 NTN SIB31-NB System Information "
+                          "messages carried on NPDSCH (3GPP TS 36.331 / TS 36.213 Table "
+                          "16.4.1.5.2-1).",
+                          UintegerValue(2),
+                          MakeUintegerAccessor(&NbIotEnbPhy::m_sib31Repetitions),
                           MakeUintegerChecker<uint16_t>(1, 2048))
             .AddAttribute("NprachCaptureEnabled",
                           "If true, allow capture effect on same-preamble NPRACH collisions.",
@@ -457,8 +542,9 @@ NbIotEnbPhy::GetTypeId()
 }
 
 NbIotEnbPhy::NbIotEnbPhy()
-    : m_beaconPeriod(MilliSeconds(500)),
+    : m_beaconPeriod(MilliSeconds(640)),
       m_npbchRepetitions(64),
+      m_sib31Repetitions(2),
       m_nprachCaptureEnabled(false),
       m_operationStarted(false),
       m_nprachCollisions(0)
@@ -488,6 +574,13 @@ NbIotEnbPhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     m_beaconEvent.Cancel();
+    for (auto& ev : m_pendingDlTxEvents)
+    {
+        ev.Cancel();
+    }
+    m_pendingDlTxEvents.clear();
+    m_dlAirSlots.clear();
+    m_macReservedSlots.clear();
     m_nprachRxCb = MakeNullCallback<void, uint64_t, uint32_t, NbIotCoverageLevel, double, double>();
     m_npuschF1RxCb = MakeNullCallback<void, uint16_t, uint8_t, bool, Ptr<Packet>, bool, double>();
     m_npuschF2RxCb = MakeNullCallback<void, uint16_t, uint8_t, bool, bool>();
@@ -529,16 +622,26 @@ NbIotEnbPhy::StartOperation()
         m_rxChannel->AddRx(this);
     }
 
-    // Send an initial beacon shortly after start so UEs measure RSRP and acquire SIB31-NB
-    m_beaconEvent = Simulator::Schedule(MilliSeconds(1), &NbIotEnbPhy::SendBroadcastBeacon, this);
+    // Send initial NPBCH (and NTN SIB31-NB on NPDSCH) shortly after start so UEs measure
+    // NRSRP and acquire NTN assistance info before Random Access.
+    m_beaconEvent = Simulator::Schedule(MilliSeconds(1), &NbIotEnbPhy::OnBeaconTimer, this);
+}
+
+void
+NbIotEnbPhy::OnBeaconTimer()
+{
+    NS_LOG_FUNCTION(this);
+    SendBroadcastBeacon();
+    ScheduleNextBeacon();
 }
 
 void
 NbIotEnbPhy::ScheduleNextBeacon()
 {
+    m_beaconEvent.Cancel();
     if (m_beaconPeriod > Seconds(0))
     {
-        m_beaconEvent = Simulator::Schedule(m_beaconPeriod, &NbIotEnbPhy::SendBroadcastBeacon, this);
+        m_beaconEvent = Simulator::Schedule(m_beaconPeriod, &NbIotEnbPhy::OnBeaconTimer, this);
     }
 }
 
@@ -548,10 +651,12 @@ NbIotEnbPhy::SendBroadcastBeacon()
     NS_LOG_FUNCTION(this);
     if (!m_txChannel)
     {
-        ScheduleNextBeacon();
         return;
     }
 
+    // Per 3GPP TS 36.211 Sec. 10.2.4, NPBCH carries MIB-NB only (subframe #0, 1 ms burst,
+    // 64-subframe combining across the 640 ms TTI). Rel-17 SIB31-NB is transmitted separately
+    // as a System Information message on NPDSCH (3GPP TS 36.331).
     auto params = Create<NbIotSpectrumSignalParameters>();
     params->cellId = m_cellId;
     params->rnti = 0; // Broadcast
@@ -560,8 +665,6 @@ NbIotEnbPhy::SendBroadcastBeacon()
     params->startTone = 0;
     params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
     params->repetitions = std::max<uint16_t>(1, m_npbchRepetitions);
-    // Keep 1 ms burst duration (subframe #0 per 10 ms frame) to avoid artificial 64 ms
-    // self-interference with concurrent NPDCCH/NPDSCH transmissions.
     params->duration = MilliSeconds(1);
     params->txPhy = this;
     params->txAntenna = m_antenna;
@@ -572,26 +675,66 @@ NbIotEnbPhy::SendBroadcastBeacon()
         0,
         NB_IOT_NUM_SUBCARRIERS_15KHZ);
 
+    EnqueueDlTx(params, true);
+
     if (m_ntnModel && m_ntnModel->IsNtnEnabled())
     {
-        params->sib31 = m_ntnModel->GenerateSib31();
+        SendSib31();
     }
+}
 
-    Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
-
-    if (feederDelay > Seconds(0))
+void
+NbIotEnbPhy::SendSib31()
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_txChannel || !m_ntnModel || !m_ntnModel->IsNtnEnabled())
     {
-        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
-    }
-    else
-    {
-        DispatchDlTx(params);
+        return;
     }
 
-    ScheduleNextBeacon();
+    // 3GPP TS 36.331 / TS 36.213 Table 16.4.1.5.2-1: Broadcast SIB31-NB on NPDSCH with
+    // SI-RNTI (0xFFFF), robust MCS 0, I_SF = 6 (N_SF = 8 subframes, si-TB = 208 bits).
+    constexpr uint8_t kSib31Mcs = 0;
+    constexpr uint8_t kSib31SfIndex = 6;
+    const uint16_t rep = std::max<uint16_t>(1, m_sib31Repetitions);
+    const uint32_t tbsBits = NbIotSpec::GetDlTbsBits(kSib31Mcs, kSib31SfIndex);
+    const double durMs = NbIotSpec::GetNpdschDurationMs(kSib31SfIndex, rep);
+
+    NbIotDci siDci;
+    siDci.format = NbIotDciFormat::DCI_N1;
+    siDci.rnti = NB_IOT_SI_RNTI;
+    siDci.mcs = kSib31Mcs;
+    siDci.resourceIndex = kSib31SfIndex;
+    siDci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    siDci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+    siDci.repetitions = rep;
+    siDci.harqFeedbackDisabled = true;
+    siDci.tbsBits = tbsBits;
+
+    auto params = Create<NbIotSpectrumSignalParameters>();
+    params->cellId = m_cellId;
+    params->rnti = NB_IOT_SI_RNTI;
+    params->channelType = NbIotChannelType::NPDSCH;
+    params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+    params->startTone = 0;
+    params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+    params->mcs = kSib31Mcs;
+    params->resourceIndex = kSib31SfIndex;
+    params->repetitions = rep;
+    params->tbsBits = tbsBits;
+    params->dci = siDci;
+    params->sib31 = m_ntnModel->GenerateSib31();
+    params->duration = MilliSeconds(durMs);
+    params->txPhy = this;
+    params->txAntenna = m_antenna;
+    params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+        m_dlCenterFreqHz,
+        NbIotSubcarrierSpacing::SCS_15_KHZ,
+        m_txPowerDbm,
+        0,
+        NB_IOT_NUM_SUBCARRIERS_15KHZ);
+
+    EnqueueDlTx(params, true);
 }
 
 void
@@ -623,19 +766,7 @@ NbIotEnbPhy::SendNpdcch(const NbIotDci& dci, uint16_t repetitions)
         0,
         NB_IOT_NUM_SUBCARRIERS_15KHZ);
 
-    Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
-
-    if (feederDelay > Seconds(0))
-    {
-        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
-    }
-    else
-    {
-        DispatchDlTx(params);
-    }
+    EnqueueDlTx(params, false);
 }
 
 void
@@ -673,14 +804,125 @@ NbIotEnbPhy::SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet)
         0,
         NB_IOT_NUM_SUBCARRIERS_15KHZ);
 
-    Time feederDelay =
+    EnqueueDlTx(params, false);
+}
+
+Time
+NbIotEnbPhy::FindFreeAirSlot(Time earliestStart,
+                             Time duration,
+                             bool respectMacReservations) const
+{
+    Time candidate = earliestStart;
+    bool moved = true;
+    while (moved)
+    {
+        moved = false;
+        for (const auto& slot : m_dlAirSlots)
+        {
+            if (slot.second <= candidate)
+            {
+                continue;
+            }
+            if (slot.first < candidate + duration)
+            {
+                candidate = slot.second;
+                moved = true;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (respectMacReservations)
+        {
+            for (const auto& slot : m_macReservedSlots)
+            {
+                if (slot.second <= candidate)
+                {
+                    continue;
+                }
+                if (slot.first < candidate + duration)
+                {
+                    candidate = slot.second;
+                    moved = true;
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+    }
+    return candidate;
+}
+
+Time
+NbIotEnbPhy::FindNextFreeDlTime(Time earliestStart, Time duration) const
+{
+    const Time now = Simulator::Now();
+    const Time clampedStart = std::max(earliestStart, now);
+    const Time feederDelay =
         (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
             ? m_ntnModel->ComputeFeederOneWayDelay()
             : Seconds(0);
 
-    if (feederDelay > Seconds(0))
+    const Time airCandidate = clampedStart + feederDelay;
+    const Time freeAir = FindFreeAirSlot(airCandidate, duration, false);
+    if (freeAir <= feederDelay)
     {
-        Simulator::Schedule(feederDelay, &NbIotEnbPhy::DispatchDlTx, this, params);
+        return clampedStart;
+    }
+    return std::max(clampedStart, freeAir - feederDelay);
+}
+
+void
+NbIotEnbPhy::ReserveMacDlWindow(Time startTime, Time endTime)
+{
+    if (endTime <= startTime)
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    const Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+    PruneExpiredSlots(m_macReservedSlots, now);
+    InsertSortedSlot(m_macReservedSlots, startTime + feederDelay, endTime + feederDelay);
+}
+
+void
+NbIotEnbPhy::EnqueueDlTx(Ptr<NbIotSpectrumSignalParameters> params, bool respectMacReservations)
+{
+    NS_LOG_FUNCTION(this << params->channelType << params->rnti);
+    if (!m_txChannel || !params)
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    PruneExpiredSlots(m_dlAirSlots, now);
+    PruneExpiredSlots(m_macReservedSlots, now);
+
+    const Time feederDelay =
+        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+            ? m_ntnModel->ComputeFeederOneWayDelay()
+            : Seconds(0);
+
+    const Time earliestAir = now + feederDelay;
+    const Time txStart = FindFreeAirSlot(earliestAir, params->duration, respectMacReservations);
+    InsertSortedSlot(m_dlAirSlots, txStart, txStart + params->duration);
+
+    m_pendingDlTxEvents.erase(std::remove_if(m_pendingDlTxEvents.begin(),
+                                             m_pendingDlTxEvents.end(),
+                                             [](const EventId& ev) { return !ev.IsPending(); }),
+                              m_pendingDlTxEvents.end());
+
+    const Time delay = txStart - now;
+    if (delay > Seconds(0))
+    {
+        m_pendingDlTxEvents.push_back(
+            Simulator::Schedule(delay, &NbIotEnbPhy::DispatchDlTx, this, params));
     }
     else
     {
@@ -1359,7 +1601,8 @@ NbIotUePhy::StartRx(Ptr<SpectrumSignalParameters> params)
     // Only enter RX state if burst is broadcast or addressed to this UE
     const bool isBroadcast =
         (nbParams->channelType == NbIotChannelType::NPBCH ||
-         nbParams->channelType == NbIotChannelType::NPSS_NSSS || nbParams->rnti == 0);
+         nbParams->channelType == NbIotChannelType::NPSS_NSSS || nbParams->rnti == 0 ||
+         nbParams->rnti == NB_IOT_SI_RNTI);
     const bool isForMe =
         isBroadcast || (m_rnti != 0 && nbParams->rnti == m_rnti) ||
         (m_raRnti != 0 && nbParams->rnti == m_raRnti) || nbParams->dci.isRar ||
@@ -1433,7 +1676,8 @@ NbIotUePhy::EndRx(uint64_t rxId)
         NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
     const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
 
-    // Handle NPBCH / SIB31-NB beacon
+    // Handle NPBCH (MIB-NB / NRSRP only; per 3GPP TS 36.211 Sec. 10.2.4 and TS 36.331,
+    // SIB31-NB is carried on broadcast NPDSCH rather than NPBCH).
     if (p->channelType == NbIotChannelType::NPBCH)
     {
         double combinedSinrLin = 0.0;
@@ -1464,14 +1708,10 @@ NbIotUePhy::EndRx(uint64_t rxId)
         {
             m_lastRsrpDbm = nrsrpDbm;
             m_lastSinrDb = combinedSinrDb;
-            if (p->sib31.valid)
-            {
-                m_cachedSib31 = p->sib31;
-            }
         }
         if (!m_beaconRxCb.IsNull())
         {
-            m_beaconRxCb(p->cellId, nrsrpDbm, p->sib31, m_ntnVisible);
+            m_beaconRxCb(p->cellId, nrsrpDbm, NbIotSib31Ntn{}, m_ntnVisible);
         }
         return;
     }
@@ -1482,8 +1722,12 @@ NbIotUePhy::EndRx(uint64_t rxId)
         return;
     }
 
+    const bool isBroadcastSib31 = (p->channelType == NbIotChannelType::NPDSCH) && p->sib31.valid &&
+                                  (p->rnti == 0 || p->rnti == NB_IOT_SI_RNTI);
+
     // Filter unicast bursts not targeted at this UE
-    const bool targeted = (p->rnti == 0) || (m_rnti != 0 && p->rnti == m_rnti) ||
+    const bool targeted = isBroadcastSib31 || (p->rnti == 0) ||
+                          (m_rnti != 0 && p->rnti == m_rnti) ||
                           (m_raRnti != 0 && p->rnti == m_raRnti) || p->dci.isRar ||
                           p->dci.isMsg4;
     if (!targeted)
@@ -1492,12 +1736,12 @@ NbIotUePhy::EndRx(uint64_t rxId)
     }
 
     // Only unicast DL-SCH data TBs addressed to this UE's C-RNTI participate in DL HARQ
-    // Chase combining; RAR, Msg4, Paging (DCI_N2), and broadcast bursts must not pollute
+    // Chase combining; RAR, Msg4, Paging (DCI_N2), and broadcast SI bursts must not pollute
     // data HARQ soft buffers (3GPP TS 36.321 Sec. 5.3.1).
-    const bool isDlDataHarq = (p->channelType == NbIotChannelType::NPDSCH) &&
+    const bool isDlDataHarq = (p->channelType == NbIotChannelType::NPDSCH) && !isBroadcastSib31 &&
                               (p->dci.format == NbIotDciFormat::DCI_N1) && !p->dci.isRar &&
-                              !p->dci.isMsg4 && (p->rnti != 0) && (m_rnti != 0) &&
-                              (p->rnti == m_rnti);
+                              !p->dci.isMsg4 && (p->rnti != 0) && (p->rnti != NB_IOT_SI_RNTI) &&
+                              (m_rnti != 0) && (p->rnti == m_rnti);
 
     double priorSinrLin = 0.0;
     if (isDlDataHarq && !m_getDlHarqSinrCb.IsNull())
@@ -1526,6 +1770,15 @@ NbIotUePhy::EndRx(uint64_t rxId)
     }
 
     m_rxTrace(m_cellId, p->rnti, p->channelType, combinedSinrDb, bler, success);
+
+    if (isBroadcastSib31)
+    {
+        if (success)
+        {
+            m_cachedSib31 = p->sib31;
+        }
+        return;
+    }
 
     if (p->channelType == NbIotChannelType::NPDCCH)
     {

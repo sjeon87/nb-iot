@@ -658,34 +658,48 @@ NbIotEnbMac::ReserveDlSlot(UeContext* ueCtx, double dlTotalDurationMs)
     const Time dur = MilliSeconds(dlTotalDurationMs);
     const Time oneWay = EstimateOneWayDelay();
 
-    // Ensure the DL arrival window at the UE does not overlap any scheduled UE UL TX window
-    // (HD-FDD Type B avoidance)
-    if (ueCtx && !ueCtx->ueUlTxWindows.empty())
+    if (m_phy)
     {
-        bool adjusted = true;
-        int guard = 0;
-        while (adjusted && guard < 32)
+        txStart = m_phy->FindNextFreeDlTime(txStart, dur);
+    }
+
+    // Ensure the DL arrival window at the UE does not overlap any scheduled UE UL TX window
+    // (HD-FDD Type B avoidance) or booked PHY broadcast slots (NPBCH / SIB31-NB).
+    bool adjusted = (ueCtx && !ueCtx->ueUlTxWindows.empty());
+    int guard = 0;
+    while (adjusted && guard < 32)
+    {
+        adjusted = false;
+        guard++;
+        Time ueRxStart = txStart + oneWay;
+        Time ueRxEnd = ueRxStart + dur;
+        for (const auto& win : ueCtx->ueUlTxWindows)
         {
-            adjusted = false;
-            guard++;
-            Time ueRxStart = txStart + oneWay;
-            Time ueRxEnd = ueRxStart + dur;
-            for (const auto& win : ueCtx->ueUlTxWindows)
+            if (ueRxStart < win.second + MilliSeconds(2) &&
+                ueRxEnd > win.first - MilliSeconds(2))
             {
-                if (ueRxStart < win.second + MilliSeconds(2) &&
-                    ueRxEnd > win.first - MilliSeconds(2))
+                Time neededTxStart = win.second + MilliSeconds(3) - oneWay;
+                if (neededTxStart > txStart)
                 {
-                    Time neededTxStart = win.second + MilliSeconds(3) - oneWay;
-                    if (neededTxStart > txStart)
-                    {
-                        txStart = neededTxStart;
-                        adjusted = true;
-                    }
+                    txStart = neededTxStart;
+                    adjusted = true;
                 }
+            }
+        }
+        if (adjusted && m_phy)
+        {
+            const Time freeStart = m_phy->FindNextFreeDlTime(txStart, dur);
+            if (freeStart > txStart)
+            {
+                txStart = freeStart;
             }
         }
     }
 
+    if (m_phy)
+    {
+        m_phy->ReserveMacDlWindow(txStart, txStart + dur);
+    }
     m_dlBusyUntil = txStart + dur + MilliSeconds(1);
     return txStart;
 }

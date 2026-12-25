@@ -5,21 +5,30 @@
  */
 
 #include "ns3/boolean.h"
+#include "ns3/constant-position-mobility-model.h"
 #include "ns3/double.h"
 #include "ns3/multi-model-spectrum-channel.h"
 #include "ns3/nb-iot-common.h"
 #include "ns3/nb-iot-error-model.h"
+#include "ns3/nb-iot-harq.h"
 #include "ns3/nb-iot-helper.h"
+#include "ns3/nb-iot-mac-header.h"
+#include "ns3/nb-iot-mac.h"
+#include "ns3/nb-iot-net-device.h"
 #include "ns3/nb-iot-ntn-model.h"
 #include "ns3/nb-iot-phy.h"
+#include "ns3/nb-iot-spectrum-signal-parameters.h"
+#include "ns3/nb-iot-spectrum-value-helper.h"
 #include "ns3/node.h"
 #include "ns3/packet.h"
 #include "ns3/propagation-delay-model.h"
 #include "ns3/propagation-loss-model.h"
 #include "ns3/simulator.h"
 #include "ns3/test.h"
+#include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -203,6 +212,164 @@ struct UlNpuschF1Observer
         {
             successCount++;
         }
+    }
+};
+
+/**
+ * @brief Captured over-the-air DL burst metadata from SpectrumChannel TxSigParams trace.
+ */
+struct DlTxBurst
+{
+    Time txStart{Seconds(0)};                                        ///< Air TX start time
+    Time txEnd{Seconds(0)};                                          ///< Air TX end time
+    Time duration{Seconds(0)};                                       ///< Burst duration
+    uint16_t cellId{0};                                              ///< Source cell ID
+    uint16_t rnti{0};                                                ///< Broadcast or UE RNTI
+    NbIotChannelType channelType{NbIotChannelType::NPDSCH};          ///< Physical channel type
+    NbIotSubcarrierSpacing scs{NbIotSubcarrierSpacing::SCS_15_KHZ};  ///< Subcarrier spacing
+    uint8_t startTone{0};                                            ///< Start tone index
+    uint8_t numTones{0};                                             ///< Active tone count
+    bool hasPsd{false};                                              ///< True if PSD is non-null
+    bool sib31Valid{false};                                          ///< True if SIB31 is valid
+    NbIotSib31Ntn sib31{};                                           ///< Attached SIB31 payload
+};
+
+/**
+ * @brief Passive DL SpectrumChannel TxSigParams observer for channel and TDM overlap checks.
+ */
+struct DlTxRecorder
+{
+    std::vector<DlTxBurst> bursts; ///< Chronological transmitted DL bursts
+
+    /**
+     * @brief Record a transmitted DL burst from SpectrumChannel TxSigParams trace.
+     *
+     * @param params Transmitted spectrum signal parameters.
+     */
+    void OnTx(Ptr<SpectrumSignalParameters> params)
+    {
+        auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+        if (!nb)
+        {
+            return;
+        }
+        const Time now = Simulator::Now();
+        bursts.push_back({now,
+                          now + nb->duration,
+                          nb->duration,
+                          nb->cellId,
+                          nb->rnti,
+                          nb->channelType,
+                          nb->scs,
+                          nb->startTone,
+                          nb->numTones,
+                          nb->psd != nullptr,
+                          nb->sib31.valid,
+                          nb->sib31});
+    }
+
+    /**
+     * @brief Count pairwise temporal overlaps among DL bursts emitted by the specified cell.
+     *
+     * Back-to-back subframes (next.txStart >= prev.txEnd - 1 us) are not counted as overlaps.
+     *
+     * @param cellId Serving cell ID to inspect.
+     * @return Number of overlapping burst pairs from cellId.
+     */
+    uint32_t CountSameCellOverlaps(uint16_t cellId) const
+    {
+        std::vector<DlTxBurst> cellBursts;
+        for (const auto& b : bursts)
+        {
+            if (b.cellId == cellId)
+            {
+                cellBursts.push_back(b);
+            }
+        }
+        std::sort(cellBursts.begin(),
+                  cellBursts.end(),
+                  [](const DlTxBurst& a, const DlTxBurst& b) {
+                      if (a.txStart != b.txStart)
+                      {
+                          return a.txStart < b.txStart;
+                      }
+                      return a.txEnd < b.txEnd;
+                  });
+
+        uint32_t overlaps = 0;
+        for (size_t i = 1; i < cellBursts.size(); ++i)
+        {
+            if (cellBursts[i].txStart + MicroSeconds(1) < cellBursts[i - 1].txEnd)
+            {
+                overlaps++;
+            }
+        }
+        return overlaps;
+    }
+};
+
+/**
+ * @brief Recorded NbIotPhy RxTrace outcome.
+ */
+struct PhyRxRecord
+{
+    uint16_t cellId{0};                                      ///< Cell ID
+    uint16_t rnti{0};                                        ///< Target or source RNTI
+    NbIotChannelType channelType{NbIotChannelType::NPDSCH};  ///< Physical channel type
+    double combinedSinrDb{0.0};                              ///< Effective combined SINR (dB)
+    double bler{0.0};                                        ///< Computed error probability
+    bool success{false};                                     ///< Decoding outcome
+};
+
+/**
+ * @brief Passive observer for NbIotPhy RxTrace notifications.
+ */
+struct PhyRxTraceObserver
+{
+    std::vector<PhyRxRecord> records; ///< Chronological RxTrace records
+
+    /**
+     * @brief Record a PHY reception outcome from RxTrace.
+     *
+     * @param cellId Cell ID.
+     * @param rnti Target or source RNTI.
+     * @param ch Physical channel type.
+     * @param sinrDb Effective combined SINR in dB.
+     * @param bler Computed BLER.
+     * @param success True if decoded successfully.
+     */
+    void OnRx(uint16_t cellId,
+              uint16_t rnti,
+              NbIotChannelType ch,
+              double sinrDb,
+              double bler,
+              bool success)
+    {
+        records.push_back({cellId, rnti, ch, sinrDb, bler, success});
+    }
+};
+
+/**
+ * @brief Passive observer for reassembled DL SDUs delivered by NbIotUeMac.
+ */
+struct DlSduRxObserver
+{
+    uint32_t rxPackets{0}; ///< Reassembled DL SDU count
+    uint32_t rxBytes{0};   ///< Cumulative reassembled DL SDU bytes
+
+    /**
+     * @brief Record a reassembled DL SDU delivered by NbIotUeMac.
+     *
+     * @param pkt Reassembled DL SDU packet.
+     */
+    void OnDlSdu(Ptr<Packet> pkt)
+    {
+        if (!pkt)
+        {
+            return;
+        }
+        rxPackets++;
+        rxBytes += pkt->GetSize();
     }
 };
 
@@ -1230,6 +1397,1523 @@ class NbIotNtnDlAfcTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify 3GPP TS 36.211 Sec. 10.2.4 and TS 36.331 separation of SIB31-NB onto broadcast
+ * NPDSCH (off NPBCH), TDM non-overlapping DL scheduling, and elimination of serving-cell DL
+ * self-interference while preserving inter-cell DL and intra-cell UL co-channel interference.
+ */
+class NbIotSib31NpdschAndDlSelfInterferenceTestCase : public TestCase
+{
+  public:
+    NbIotSib31NpdschAndDlSelfInterferenceTestCase()
+        : TestCase("NB-IoT TS 36.211 Sec. 10.2.4 and TS 36.331 SIB31-NB on NPDSCH and "
+                   "serving-cell DL self-interference elimination")
+    {
+    }
+
+  private:
+    /**
+     * @brief Verify NPBCH carries MIB-NB/NRSRP only (never SIB31-NB) while NTN SIB31-NB is
+     * broadcast on non-overlapping NPDSCH across Regenerative, Transparent, and Terrestrial modes.
+     */
+    void VerifySib31OnNpdschAndNpbchClean()
+    {
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double enbTxPowerDbm = 43.0;
+        constexpr double targetRxPowerDbm = -95.0; // +19.45 dB DL SNR over 180 kHz
+        const double reOffsetDb =
+            10.0 * std::log10(static_cast<double>(NB_IOT_NUM_SUBCARRIERS_15KHZ));
+
+        // Phase A: NTN LEO 600 km Regenerative.
+        {
+            DlTxRecorder txRec;
+            DlBeaconObserver beaconObs;
+            DlNpdschObserver npdschObs;
+            DlBeaconObserver farBeaconObs;
+            NtnTestCleanupGuard cleanup;
+
+            Ptr<Node> satNode = CreateObject<Node>();
+            Ptr<Node> ueNode = CreateObject<Node>();
+            Ptr<Node> farUeNode = CreateObject<Node>();
+
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 2.0, 2.0, 0.0);
+            auto farUeMob =
+                NbIotHelper::InstallGroundGeocentricMobility(farUeNode, 45.0, 90.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetCarrierFrequencyHz(dlFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.05));
+            ntnModel->AssignStreams(601);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(enbTxPowerDbm - targetRxPowerDbm);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxPowerDbm);
+            enbPhy->SetMobility(satMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(1001);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetNoiseFigureDb(7.0);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(602);
+            uePhy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+            uePhy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+
+            auto farUePhy = CreateObject<NbIotUePhy>();
+            farUePhy->SetCellId(1);
+            farUePhy->SetImsi(2);
+            farUePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            farUePhy->SetNoiseFigureDb(7.0);
+            farUePhy->SetMobility(farUeMob);
+            farUePhy->SetNtnModel(ntnModel);
+            farUePhy->SetChannel(dlChannel);
+            farUePhy->GetErrorModel()->AssignStreams(603);
+            farUePhy->SetBeaconRxCallback(
+                MakeCallback(&DlBeaconObserver::OnBeaconRx, &farBeaconObs));
+
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(farUePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlTxRecorder::OnTx, &txRec));
+
+            uePhy->StartOperation();
+            farUePhy->StartOperation();
+            enbPhy->StartOperation();
+
+            Simulator::Stop(MilliSeconds(1400));
+            Simulator::Run();
+
+            uint32_t npbchCount = 0;
+            uint32_t npbchWithSib31 = 0;
+            uint32_t npdschSib31Count = 0;
+            for (const auto& b : txRec.bursts)
+            {
+                if (b.channelType == NbIotChannelType::NPBCH)
+                {
+                    npbchCount++;
+                    if (b.sib31Valid)
+                    {
+                        npbchWithSib31++;
+                    }
+                }
+                else if (b.channelType == NbIotChannelType::NPDSCH && b.sib31Valid)
+                {
+                    npdschSib31Count++;
+                    NS_TEST_EXPECT_MSG_EQ(
+                        b.rnti == 0u || b.rnti == 0xFFFFu,
+                        true,
+                        "Broadcast SIB31-NB NPDSCH must use broadcast RNTI (0 or SI-RNTI 0xFFFF)");
+                    NS_TEST_EXPECT_MSG_EQ(b.scs,
+                                          NbIotSubcarrierSpacing::SCS_15_KHZ,
+                                          "SIB31-NB NPDSCH must use 15 kHz DL SCS");
+                    NS_TEST_EXPECT_MSG_EQ(b.startTone,
+                                          0u,
+                                          "SIB31-NB NPDSCH must start at subcarrier 0");
+                    NS_TEST_EXPECT_MSG_EQ(b.numTones,
+                                          NB_IOT_NUM_SUBCARRIERS_15KHZ,
+                                          "SIB31-NB NPDSCH must span all 12 DL subcarriers");
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(b.duration,
+                                                MilliSeconds(1),
+                                                "SIB31-NB NPDSCH must have >= 1 ms air duration");
+                    NS_TEST_EXPECT_MSG_EQ(b.hasPsd, true, "SIB31-NB NPDSCH must carry TX PSD");
+                    NS_TEST_EXPECT_MSG_EQ(b.sib31.payloadMode,
+                                          NbIotNtnPayloadMode::NTN_REGENERATIVE,
+                                          "Regenerative SIB31-NB payloadMode mismatch");
+                    NS_TEST_EXPECT_MSG_EQ(b.sib31.orbitType,
+                                          NbIotNtnOrbitType::LEO,
+                                          "Regenerative LEO SIB31-NB orbitType mismatch");
+                    NS_TEST_EXPECT_MSG_GT(
+                        b.sib31.satPositionEcef.GetLength(),
+                        6.5e6,
+                        "SIB31-NB must contain valid LEO ECEF satellite position");
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchCount,
+                                        1u,
+                                        "Regenerative eNB must broadcast NPBCH");
+            NS_TEST_EXPECT_MSG_EQ(npbchWithSib31,
+                                  0u,
+                                  "Per 3GPP TS 36.211 Sec. 10.2.4, NPBCH must carry MIB-NB only "
+                                  "and never SIB31-NB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npdschSib31Count,
+                                        1u,
+                                        "Per 3GPP TS 36.331, NTN Regenerative SIB31-NB must be "
+                                        "broadcast on NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(
+                txRec.CountSameCellOverlaps(1),
+                0u,
+                "Serving cell NPBCH and SIB31-NB NPDSCH must not overlap in time");
+
+            NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                                  npbchCount,
+                                  "Visible UE must decode every NPBCH beacon at +19.45 dB SNR");
+            for (const auto& ev : beaconObs.events)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ev.sib31.valid,
+                                      false,
+                                      "NPBCH BeaconRxCallback must not carry SIB31-NB");
+                NS_TEST_EXPECT_MSG_EQ(ev.visible,
+                                      true,
+                                      "Visible UE beacon callback must report visible=true");
+                NS_TEST_EXPECT_MSG_EQ_TOL(ev.rsrpDbm,
+                                          targetRxPowerDbm - reOffsetDb,
+                                          0.05,
+                                          "NPBCH per-RE NRSRP must remain exact");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().valid,
+                                  true,
+                                  "Visible UE must acquire and cache SIB31-NB from NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->IsSib31Valid(),
+                                  true,
+                                  "Cached SIB31-NB acquired via NPDSCH must be valid");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().payloadMode,
+                                  NbIotNtnPayloadMode::NTN_REGENERATIVE,
+                                  "Cached SIB31-NB payloadMode must match Regenerative eNB");
+            NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
+                                  0u,
+                                  "Broadcast SIB31-NB NPDSCH must not invoke unicast/MAC "
+                                  "NpdschRxCallback");
+
+            NS_TEST_EXPECT_MSG_EQ(farUePhy->IsSatelliteVisible(),
+                                  false,
+                                  "Below-horizon UE must remain invisible");
+            NS_TEST_EXPECT_MSG_EQ(farUePhy->GetCachedSib31().valid,
+                                  false,
+                                  "Below-horizon UE must not cache SIB31-NB from NPDSCH");
+        }
+
+        // Phase B: NTN LEO 600 km Transparent (feeder + service link).
+        {
+            DlTxRecorder txRec;
+            DlBeaconObserver beaconObs;
+            DlNpdschObserver npdschObs;
+            NtnTestCleanupGuard cleanup;
+
+            Ptr<Node> satNode = CreateObject<Node>();
+            Ptr<Node> gwNode = CreateObject<Node>();
+            Ptr<Node> ueNode = CreateObject<Node>();
+
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto gwMob = NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 2.0, 2.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetGatewayMobility(gwMob);
+            ntnModel->SetCarrierFrequencyHz(dlFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.05));
+            ntnModel->AssignStreams(604);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(enbTxPowerDbm - targetRxPowerDbm);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxPowerDbm);
+            enbPhy->SetMobility(gwMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(1001);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetNoiseFigureDb(7.0);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(605);
+            uePhy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+            uePhy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlTxRecorder::OnTx, &txRec));
+
+            uePhy->StartOperation();
+            enbPhy->StartOperation();
+
+            Simulator::Stop(MilliSeconds(1400));
+            Simulator::Run();
+
+            uint32_t npbchCount = 0;
+            uint32_t npbchWithSib31 = 0;
+            uint32_t npdschSib31Count = 0;
+            for (const auto& b : txRec.bursts)
+            {
+                if (b.channelType == NbIotChannelType::NPBCH)
+                {
+                    npbchCount++;
+                    if (b.sib31Valid)
+                    {
+                        npbchWithSib31++;
+                    }
+                }
+                else if (b.channelType == NbIotChannelType::NPDSCH && b.sib31Valid)
+                {
+                    npdschSib31Count++;
+                    NS_TEST_EXPECT_MSG_EQ(b.sib31.payloadMode,
+                                          NbIotNtnPayloadMode::NTN_TRANSPARENT,
+                                          "Transparent SIB31-NB payloadMode mismatch");
+                    NS_TEST_EXPECT_MSG_GT(b.sib31.commonTaMs,
+                                          3.0,
+                                          "Transparent LEO SIB31-NB must include 2x feeder TA");
+                    NS_TEST_EXPECT_MSG_GT(
+                        b.sib31.kCellOffsetMs,
+                        0u,
+                        "Transparent LEO SIB31-NB must include positive K_offset");
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchCount,
+                                        1u,
+                                        "Transparent eNB must broadcast NPBCH");
+            NS_TEST_EXPECT_MSG_EQ(npbchWithSib31,
+                                  0u,
+                                  "Transparent NPBCH must never carry SIB31-NB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npdschSib31Count,
+                                        1u,
+                                        "Transparent SIB31-NB must be broadcast on NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(txRec.CountSameCellOverlaps(1),
+                                  0u,
+                                  "Transparent NPBCH and SIB31-NB NPDSCH must not overlap");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().valid,
+                                  true,
+                                  "Transparent UE must cache SIB31-NB from NPDSCH");
+            NS_TEST_EXPECT_MSG_GT(uePhy->GetCachedSib31().commonTaMs,
+                                  3.0,
+                                  "Cached Transparent SIB31-NB must retain common TA");
+            NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
+                                  0u,
+                                  "Transparent SIB31-NB NPDSCH must not invoke NpdschRxCallback");
+            for (const auto& ev : beaconObs.events)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ev.sib31.valid,
+                                      false,
+                                      "Transparent NPBCH BeaconRxCallback must not carry SIB31-NB");
+            }
+        }
+
+        // Phase C: Terrestrial mode (no NTN model) must emit NPBCH only and zero SIB31-NB NPDSCH.
+        {
+            DlTxRecorder txRec;
+            DlBeaconObserver beaconObs;
+            NtnTestCleanupGuard cleanup;
+
+            auto enbNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            enbMob->SetPosition(Vector(0.0, 0.0, 30.0));
+            ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+            enbNode->AggregateObject(enbMob);
+            ueNode->AggregateObject(ueMob);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(enbTxPowerDbm - targetRxPowerDbm);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(925.0e6);
+            enbPhy->SetTxPowerDbm(enbTxPowerDbm);
+            enbPhy->SetMobility(enbMob);
+            enbPhy->SetTxChannel(dlChannel);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetDlCenterFrequencyHz(925.0e6);
+            uePhy->SetNoiseFigureDb(7.0);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(606);
+            uePhy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(dlChannel);
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlTxRecorder::OnTx, &txRec));
+
+            uePhy->StartOperation();
+            enbPhy->StartOperation();
+
+            Simulator::Stop(MilliSeconds(1400));
+            Simulator::Run();
+
+            uint32_t npbchCount = 0;
+            uint32_t sib31BurstCount = 0;
+            for (const auto& b : txRec.bursts)
+            {
+                if (b.channelType == NbIotChannelType::NPBCH)
+                {
+                    npbchCount++;
+                }
+                if (b.sib31Valid)
+                {
+                    sib31BurstCount++;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchCount,
+                                        1u,
+                                        "Terrestrial eNB must broadcast NPBCH");
+            NS_TEST_EXPECT_MSG_EQ(sib31BurstCount,
+                                  0u,
+                                  "Terrestrial eNB must never transmit NTN SIB31-NB");
+            NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                                  npbchCount,
+                                  "Terrestrial UE must decode every NPBCH beacon");
+        }
+    }
+
+    /**
+     * @brief Verify UE PHY refuses to cache SIB31-NB from NPBCH, applies NbIotErrorModel to
+     * SIB31-NB on NPDSCH (low SNR, inter-cell interference, non-serving cell), and isolates
+     * broadcast SIB31-NB NPDSCH from NpdschRxCallback and DL data HARQ 0 soft-combining buffers.
+     */
+    void VerifyUePhySib31ChannelGatingErrorModelAndHarqIsolation()
+    {
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double enbTxPowerDbm = 43.0;
+        constexpr double ueNfDb = 7.0;
+        const double dlNoise180kDbm =
+            NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb + 10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double reOffsetDb =
+            10.0 * std::log10(static_cast<double>(NB_IOT_NUM_SUBCARRIERS_15KHZ));
+
+        // Step 1: Injected NPBCH carrying sib31.valid=true MUST NOT populate UE cached SIB31-NB.
+        {
+            DlBeaconObserver beaconObs;
+            NtnTestCleanupGuard cleanup;
+
+            auto satNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 0.0, 0.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetCarrierFrequencyHz(dlFreqHz);
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+
+            constexpr double rxDbm = -90.0;
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(enbTxPowerDbm - rxDbm);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxPowerDbm);
+            enbPhy->SetMobility(satMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetNoiseFigureDb(ueNfDb);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(610);
+            uePhy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+
+            uePhy->StartOperation();
+
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                auto params = Create<NbIotSpectrumSignalParameters>();
+                params->cellId = 1;
+                params->rnti = 0;
+                params->channelType = NbIotChannelType::NPBCH;
+                params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+                params->startTone = 0;
+                params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+                params->repetitions = 64;
+                params->duration = MilliSeconds(1);
+                params->sib31 = ntnModel->GenerateSib31();
+                params->txPhy = enbPhy;
+                params->txAntenna = DynamicCast<AntennaModel>(enbPhy->GetAntenna());
+                params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+                    dlFreqHz,
+                    NbIotSubcarrierSpacing::SCS_15_KHZ,
+                    enbTxPowerDbm,
+                    0,
+                    NB_IOT_NUM_SUBCARRIERS_15KHZ);
+                dlChannel->StartTx(params);
+            });
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                                  1u,
+                                  "Injected NPBCH at strong SNR must still decode for RSRP");
+            if (!beaconObs.events.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(beaconObs.events[0].sib31.valid,
+                                      false,
+                                      "UE PHY must not deliver SIB31-NB from NPBCH callback");
+            }
+            NS_TEST_EXPECT_MSG_EQ_TOL(uePhy->GetLastRsrpDbm(),
+                                      rxDbm - reOffsetDb,
+                                      0.05,
+                                      "UE PHY must still compute per-RE NRSRP on NPBCH");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().valid,
+                                  false,
+                                  "Per 3GPP TS 36.211 Sec. 10.2.4 / TS 36.331, UE PHY must not "
+                                  "cache SIB31-NB carried on NPBCH");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->IsSib31Valid(),
+                                  false,
+                                  "IsSib31Valid() must remain false when only NPBCH was received");
+        }
+
+        // Step 2: NPDSCH SIB31-NB error-model gating, cell filtering, inter-cell interference,
+        // and DL data HARQ 0 Chase-combining soft-buffer isolation.
+        {
+            DlNpdschObserver npdschObs;
+            PhyRxTraceObserver rxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr uint16_t ueRnti = 1001;
+            constexpr double targetSinrDb = -3.0;
+            const double singleRepSinrLin = NbIotSpec::DbToLinear(targetSinrDb);
+            const double baseLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSinrDb);
+            const double weakLossDb = enbTxPowerDbm - (dlNoise180kDbm - 25.0);
+            const double strongLossDb = enbTxPowerDbm - (dlNoise180kDbm + 20.0);
+
+            auto sat1Node = CreateObject<Node>();
+            auto sat2Node = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto sat1Mob =
+                NbIotHelper::InstallLeoSatelliteMobility(sat1Node, 600.0, 53.0, 0.0, 0.0);
+            auto sat2Mob =
+                NbIotHelper::InstallLeoSatelliteMobility(sat2Node, 600.0, 53.0, 0.0, 0.001);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 0.0, 0.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(sat1Mob);
+            ntnModel->SetCarrierFrequencyHz(dlFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(10.0)));
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetLoss(sat1Mob, ueMob, baseLossDb, true);
+            dlLoss->SetLoss(sat2Mob, ueMob, strongLossDb, true);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enb1Phy = CreateObject<NbIotEnbPhy>();
+            enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb1Phy->SetCellId(1);
+            enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb1Phy->SetMobility(sat1Mob);
+            enb1Phy->SetNtnModel(ntnModel);
+            enb1Phy->SetTxChannel(dlChannel);
+
+            auto enb2Phy = CreateObject<NbIotEnbPhy>();
+            enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb2Phy->SetCellId(2);
+            enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb2Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb2Phy->SetMobility(sat2Mob);
+            enb2Phy->SetTxChannel(dlChannel);
+
+            auto dlHarq = CreateObject<NbIotHarqManager>();
+            dlHarq->SetNumProcesses(2);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(ueRnti);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetNoiseFigureDb(ueNfDb);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(611);
+            uePhy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+            uePhy->SetGetDlHarqPriorSinrCallback(
+                MakeCallback(&NbIotHarqManager::GetRxPriorSinrLinear, dlHarq));
+            uePhy->SetUpdateDlHarqSinrCallback(
+                MakeCallback(&NbIotHarqManager::UpdateRxCombiningState, dlHarq));
+            uePhy->TraceConnectWithoutContext("RxTrace",
+                                              MakeCallback(&PhyRxTraceObserver::OnRx, &rxObs));
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(enb2Phy);
+            cleanup.Track(uePhy);
+            cleanup.Track(dlHarq);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+
+            uePhy->StartOperation();
+
+            // Unicast DL data HARQ 0 TB (MCS 13, R=1) fails at -3 dB and seeds soft buffer.
+            NbIotDci dataDci;
+            dataDci.format = NbIotDciFormat::DCI_N1;
+            dataDci.rnti = ueRnti;
+            dataDci.mcs = 13;
+            dataDci.resourceIndex = 0;
+            dataDci.repetitions = 1;
+            dataDci.harqProcessId = 0;
+            dataDci.ndi = true;
+            dataDci.harqFeedbackDisabled = false;
+            dataDci.tbsBits = NbIotSpec::GetDlTbsBits(dataDci.mcs, dataDci.resourceIndex);
+
+            NbIotMacHeader dataHdr;
+            dataHdr.SetPduType(NbIotMacPduType::DATA_SEGMENT);
+            dataHdr.SetRnti(ueRnti);
+            dataHdr.SetSduId(1);
+            dataHdr.SetSegmentIndex(0);
+            dataHdr.SetIsLastSegment(true);
+            Ptr<Packet> dataPkt = Create<Packet>(4);
+            dataPkt->AddHeader(dataHdr);
+
+            auto injectSib31Npdsch = [&](Ptr<NbIotEnbPhy> srcEnb,
+                                         uint16_t cellId,
+                                         uint8_t mcs,
+                                         uint16_t reps) {
+                auto params = Create<NbIotSpectrumSignalParameters>();
+                params->cellId = cellId;
+                params->rnti = 0;
+                params->channelType = NbIotChannelType::NPDSCH;
+                params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+                params->startTone = 0;
+                params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+                params->mcs = mcs;
+                params->resourceIndex = 3;
+                params->repetitions = reps;
+                params->dci.format = NbIotDciFormat::DCI_N1;
+                params->dci.rnti = 0;
+                params->dci.harqFeedbackDisabled = true;
+                params->duration = MilliSeconds(NbIotSpec::GetNpdschDurationMs(3, reps));
+                params->sib31 = ntnModel->GenerateSib31();
+                params->txPhy = srcEnb;
+                params->txAntenna = DynamicCast<AntennaModel>(srcEnb->GetAntenna());
+                params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+                    dlFreqHz,
+                    NbIotSubcarrierSpacing::SCS_15_KHZ,
+                    enbTxPowerDbm,
+                    0,
+                    NB_IOT_NUM_SUBCARRIERS_15KHZ);
+                dlChannel->StartTx(params);
+            };
+
+            bool sibValidAfterWeak = true;
+            bool sibValidAfterNonServing = true;
+            bool sibValidAfterServing = false;
+            bool isSibValidAfterServing = false;
+            Time cachedEpochAfterServing = Seconds(0);
+            uint32_t npdschCountAfterSib = 0;
+
+            // 2a (t=10 ms): Seed unicast DL HARQ 0 soft buffer at -3.0 dB.
+            Simulator::Schedule(MilliSeconds(10),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb1Phy,
+                                dataDci,
+                                dataPkt->Copy());
+
+            // 2b (t=30 ms): Weak (-25 dB SNR) serving SIB31-NB NPDSCH must fail error model.
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                dlLoss->SetLoss(sat1Mob, ueMob, weakLossDb, true);
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() { injectSib31Npdsch(enb1Phy, 1, 4, 1); });
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                sibValidAfterWeak = uePhy->GetCachedSib31().valid;
+                dlLoss->SetLoss(sat1Mob, ueMob, baseLossDb, true);
+            });
+
+            // 2c (t=50 ms): Strong non-serving cell 2 SIB31-NB NPDSCH must be ignored.
+            Simulator::Schedule(MilliSeconds(50), [&]() { injectSib31Npdsch(enb2Phy, 2, 0, 4); });
+            Simulator::Schedule(MilliSeconds(75), [&]() {
+                sibValidAfterNonServing = uePhy->GetCachedSib31().valid;
+            });
+
+            // 2d (t=80 ms): Serving cell 1 SIB31-NB NPDSCH (MCS 0, R=8 -> +5.13 dB) must decode
+            // without firing NpdschRxCallback or corrupting DL HARQ 0 soft buffer.
+            Simulator::Schedule(MilliSeconds(80), [&]() { injectSib31Npdsch(enb1Phy, 1, 0, 8); });
+            Simulator::Schedule(MilliSeconds(125), [&]() {
+                sibValidAfterServing = uePhy->GetCachedSib31().valid;
+                isSibValidAfterServing = uePhy->IsSib31Valid();
+                cachedEpochAfterServing = uePhy->GetCachedSib31().epochTime;
+                npdschCountAfterSib = npdschObs.totalCount;
+            });
+
+            // 2e (t=135 ms): Unicast DL HARQ 0 retx must retain full +3.01 dB Chase combining.
+            Simulator::Schedule(MilliSeconds(135),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enb1Phy,
+                                dataDci,
+                                dataPkt->Copy());
+
+            // 2f (t=160 ms): Serving SIB31-NB NPDSCH under -40 dB inter-cell interference must
+            // fail error model and not overwrite cached SIB31 epoch.
+            Simulator::Schedule(MilliSeconds(155), [&]() {
+                dlLoss->SetLoss(sat1Mob, ueMob, enbTxPowerDbm - (-80.0), true);
+                dlLoss->SetLoss(sat2Mob, ueMob, enbTxPowerDbm - (-40.0), true);
+            });
+            Simulator::Schedule(MilliSeconds(160), [&]() {
+                auto interf = Create<NbIotSpectrumSignalParameters>();
+                interf->cellId = 2;
+                interf->rnti = 2002;
+                interf->channelType = NbIotChannelType::NPDSCH;
+                interf->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+                interf->startTone = 0;
+                interf->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+                interf->repetitions = 1;
+                interf->duration = MilliSeconds(10);
+                interf->txPhy = enb2Phy;
+                interf->txAntenna = DynamicCast<AntennaModel>(enb2Phy->GetAntenna());
+                interf->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+                    dlFreqHz,
+                    NbIotSubcarrierSpacing::SCS_15_KHZ,
+                    enbTxPowerDbm,
+                    0,
+                    NB_IOT_NUM_SUBCARRIERS_15KHZ);
+                dlChannel->StartTx(interf);
+            });
+            Simulator::Schedule(MilliSeconds(162), [&]() { injectSib31Npdsch(enb1Phy, 1, 0, 1); });
+
+            Simulator::Stop(MilliSeconds(190));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> unicastRx;
+            for (const auto& rec : rxObs.records)
+            {
+                if (rec.rnti == ueRnti && rec.channelType == NbIotChannelType::NPDSCH)
+                {
+                    unicastRx.push_back(rec);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(sibValidAfterWeak,
+                                  false,
+                                  "Weak (-25 dB SNR) SIB31-NB NPDSCH must fail error model");
+            NS_TEST_EXPECT_MSG_EQ(sibValidAfterNonServing,
+                                  false,
+                                  "Non-serving cell 2 SIB31-NB NPDSCH must not populate cell 1 "
+                                  "cached SIB31-NB");
+            NS_TEST_EXPECT_MSG_EQ(sibValidAfterServing,
+                                  true,
+                                  "Serving cell 1 SIB31-NB NPDSCH must decode and cache SIB31-NB");
+            NS_TEST_EXPECT_MSG_EQ(isSibValidAfterServing,
+                                  true,
+                                  "IsSib31Valid() must be true after serving SIB31-NB NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(npdschCountAfterSib,
+                                  1u,
+                                  "Broadcast SIB31-NB NPDSCH must not invoke NpdschRxCallback");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().epochTime,
+                                  cachedEpochAfterServing,
+                                  "Inter-cell interfered (-40 dB) SIB31-NB NPDSCH must fail and "
+                                  "not overwrite cached SIB31 epoch");
+
+            NS_TEST_ASSERT_MSG_EQ(unicastRx.size(),
+                                  2u,
+                                  "Both unicast DL HARQ 0 attempts must be traced in RxTrace");
+            NS_TEST_EXPECT_MSG_EQ(unicastRx[0].success,
+                                  false,
+                                  "Unicast DL HARQ 0 attempt 1 must fail at -3.0 dB");
+            NS_TEST_EXPECT_MSG_EQ_TOL(unicastRx[0].combinedSinrDb,
+                                      targetSinrDb,
+                                      0.05,
+                                      "Unicast DL HARQ 0 attempt 1 SINR mismatch");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                unicastRx[1].combinedSinrDb,
+                NbIotSpec::LinearToDb(2.0 * singleRepSinrLin),
+                0.05,
+                "Intervening SIB31-NB NPDSCH must not pollute DL data HARQ 0 soft buffer");
+        }
+    }
+
+    /**
+     * @brief Verify serving-cell DL self-interference elimination and TDM non-overlap across:
+     * (A) periodic 500 ms broadcast and explicit SendBroadcastBeacon() during active NPDSCH/NPDCCH,
+     * (B) direct ComputeInterferenceWatts() same-cell DL vs inter-cell DL vs intra-cell UL, and
+     * (C) full MAC+PHY NTN LEO E2E continuous DL transfer across default periodic broadcasts.
+     */
+    void VerifyNoServingCellDlSelfInterferenceAndTxSerialization()
+    {
+        // Phase A: PHY periodic 500 ms broadcast + explicit SendBroadcastBeacon() straddling
+        // active serving-cell NPDSCH and NPDCCH bursts.
+        {
+            DlTxRecorder txRec;
+            DlBeaconObserver beaconObs;
+            DlDciObserver dciObs;
+            DlNpdschObserver npdschObs;
+            PhyRxTraceObserver rxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr double dlFreqHz = 2170.0e6;
+            constexpr double enbTxPowerDbm = 43.0;
+            constexpr double ueNfDb = 7.0;
+            constexpr double targetSnrDb = 20.0;
+            constexpr uint16_t ueRnti = 1001;
+            const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double lossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+
+            auto satNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 0.0, 0.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetCarrierFrequencyHz(dlFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(lossDb);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(MilliSeconds(500)));
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxPowerDbm);
+            enbPhy->SetMobility(satMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(ueRnti);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetNoiseFigureDb(ueNfDb);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(620);
+            uePhy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+            uePhy->SetDciRxCallback(MakeCallback(&DlDciObserver::OnDciRx, &dciObs));
+            uePhy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+            uePhy->TraceConnectWithoutContext("RxTrace",
+                                              MakeCallback(&PhyRxTraceObserver::OnRx, &rxObs));
+
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlTxRecorder::OnTx, &txRec));
+
+            uePhy->StartOperation();
+            enbPhy->StartOperation(); // Initial broadcast at t=1 ms, periodic at 501 ms, 1001+ ms.
+
+            // MCS 13, I_SF=7 (10 SF), R=2 -> 20 ms NPDSCH. Without self-interference: +22.71 dB
+            // (BLER=0). With self-interference (SINR<=0 dB): +2.67 dB vs sinr50=+8.3 dB (BLER=1).
+            NbIotDci npdschDci;
+            npdschDci.format = NbIotDciFormat::DCI_N1;
+            npdschDci.rnti = ueRnti;
+            npdschDci.mcs = 13;
+            npdschDci.resourceIndex = 7;
+            npdschDci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+            npdschDci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+            npdschDci.repetitions = 2;
+            npdschDci.harqProcessId = 0;
+            npdschDci.ndi = true;
+            npdschDci.tbsBits = NbIotSpec::GetDlTbsBits(npdschDci.mcs, npdschDci.resourceIndex);
+
+            NbIotDci npdschDci2 = npdschDci;
+            npdschDci2.harqProcessId = 1;
+
+            // Straddle periodic beacon #1 (t=501 ms) with 20 ms NPDSCH [495, 515] ms.
+            Simulator::Schedule(MilliSeconds(495),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enbPhy,
+                                npdschDci,
+                                Create<Packet>(32));
+            // Straddle periodic beacon #2 (t=1001..1015 ms) with 40 ms NPDCCH [995, 1035] ms.
+            Simulator::Schedule(MilliSeconds(995), &NbIotEnbPhy::SendNpdcch, enbPhy, npdschDci, 40);
+            // Straddle explicit SendBroadcastBeacon() at t=1205 ms with 20 ms NPDSCH [1200, 1220].
+            Simulator::Schedule(MilliSeconds(1200),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enbPhy,
+                                npdschDci2,
+                                Create<Packet>(32));
+            Simulator::Schedule(MilliSeconds(1205), &NbIotEnbPhy::SendBroadcastBeacon, enbPhy);
+
+            Simulator::Stop(MilliSeconds(1350));
+            Simulator::Run();
+
+            uint32_t npbchTxCount = 0;
+            uint32_t npbchWithSib31 = 0;
+            uint32_t sib31NpdschCount = 0;
+            for (const auto& b : txRec.bursts)
+            {
+                if (b.channelType == NbIotChannelType::NPBCH)
+                {
+                    npbchTxCount++;
+                    if (b.sib31Valid)
+                    {
+                        npbchWithSib31++;
+                    }
+                }
+                else if (b.channelType == NbIotChannelType::NPDSCH && b.sib31Valid)
+                {
+                    sib31NpdschCount++;
+                }
+            }
+
+            std::vector<PhyRxRecord> unicastNpdschRx;
+            std::vector<PhyRxRecord> unicastNpdcchRx;
+            for (const auto& rec : rxObs.records)
+            {
+                if (rec.rnti != ueRnti)
+                {
+                    continue;
+                }
+                if (rec.channelType == NbIotChannelType::NPDSCH)
+                {
+                    unicastNpdschRx.push_back(rec);
+                }
+                else if (rec.channelType == NbIotChannelType::NPDCCH)
+                {
+                    unicastNpdcchRx.push_back(rec);
+                }
+            }
+
+            const double expectedNpdschSinrDb =
+                targetSnrDb + 10.0 * std::log10(std::pow(2.0, 0.90));
+            const double expectedNpdcchSinrDb =
+                targetSnrDb + 10.0 * std::log10(std::pow(40.0, 0.90));
+
+            NS_TEST_EXPECT_MSG_EQ(txRec.CountSameCellOverlaps(1),
+                                  0u,
+                                  "Serving cell NPBCH, SIB31-NB NPDSCH, NPDCCH, and NPDSCH must "
+                                  "not overlap in time on DL channel");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchTxCount,
+                                        4u,
+                                        "All 4 scheduled/explicit NPBCH bursts must transmit");
+            NS_TEST_EXPECT_MSG_EQ(npbchWithSib31,
+                                  0u,
+                                  "NPBCH bursts must never carry SIB31-NB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(sib31NpdschCount,
+                                        1u,
+                                        "SIB31-NB must be broadcast on NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                                  npbchTxCount,
+                                  "All NPBCH bursts must decode cleanly without self-interference");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCachedSib31().valid,
+                                  true,
+                                  "UE must retain valid SIB31-NB from NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
+                                  1u,
+                                  "NPDCCH straddling periodic beacon must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(npdschObs.totalCount,
+                                  2u,
+                                  "Both unicast NPDSCH bursts must reach NpdschRxCallback");
+            NS_TEST_EXPECT_MSG_EQ(npdschObs.successCount,
+                                  2u,
+                                  "Both MCS 13 NPDSCH bursts straddling beacons must decode "
+                                  "(no <= 0 dB self-interference collapse)");
+
+            NS_TEST_ASSERT_MSG_EQ(unicastNpdschRx.size(),
+                                  2u,
+                                  "Both unicast NPDSCH bursts must appear in RxTrace");
+            for (const auto& rec : unicastNpdschRx)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.success,
+                                      true,
+                                      "Unicast NPDSCH must succeed without self-interference");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    rec.combinedSinrDb,
+                    expectedNpdschSinrDb,
+                    0.15,
+                    "Unicast NPDSCH must achieve full +22.71 dB thermal SINR (not <= 0 dB "
+                    "single-rep self-interference)");
+            }
+            NS_TEST_ASSERT_MSG_EQ(unicastNpdcchRx.size(),
+                                  1u,
+                                  "Unicast NPDCCH burst must appear in RxTrace");
+            NS_TEST_EXPECT_MSG_EQ(unicastNpdcchRx[0].success,
+                                  true,
+                                  "Unicast NPDCCH must succeed without self-interference");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                unicastNpdcchRx[0].combinedSinrDb,
+                expectedNpdcchSinrDb,
+                0.15,
+                "Unicast NPDCCH must achieve full +34.42 dB thermal SINR (not -20 dB drop from "
+                "serving-cell self-interference)");
+        }
+
+        // Phase B: Direct ComputeInterferenceWatts() check:
+        // B1: Same-cell DL overlap -> ZERO self-interference (+20 dB SNR, BLER=0).
+        // B2: Inter-cell DL overlap (cell 2 at equal RX power) -> ~0 dB SINR, BLER=1.
+        // B3: Intra-cell UL overlap (UE1 + UE2 in cell 1 at equal RX power) -> ~0 dB SINR, BLER=1.
+        {
+            DlBeaconObserver beaconObs;
+            DlDciObserver dciObs;
+            DlNpdschObserver npdschObs;
+            PhyRxTraceObserver ueRxObs;
+            PhyRxTraceObserver enbRxObs;
+            NtnTestCleanupGuard cleanup;
+
+            constexpr double dlFreqHz = 925.0e6;
+            constexpr double ulFreqHz = 880.0e6;
+            constexpr double enbTxPowerDbm = 43.0;
+            constexpr double ueTxPowerDbm = 23.0;
+            constexpr double ueNfDb = 7.0;
+            constexpr double enbNfDb = 5.0;
+            constexpr double targetSnrDb = 20.0;
+            constexpr uint16_t ue1Rnti = 1001;
+            constexpr uint16_t ue2Rnti = 1002;
+
+            const double dlNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double ulNoise180kDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                          10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double dlLossDb = enbTxPowerDbm - (dlNoise180kDbm + targetSnrDb);
+            const double ulLossDb = ueTxPowerDbm - (ulNoise180kDbm + targetSnrDb);
+            const double expectedEqualInterfSinrDb =
+                NbIotSpec::LinearToDb(1.0 / (1.0 + NbIotSpec::DbToLinear(-targetSnrDb)));
+
+            auto enb1Node = CreateObject<Node>();
+            auto enb2Node = CreateObject<Node>();
+            auto ue1Node = CreateObject<Node>();
+            auto ue2Node = CreateObject<Node>();
+
+            auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto enb2Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue1Mob = CreateObject<ConstantPositionMobilityModel>();
+            auto ue2Mob = CreateObject<ConstantPositionMobilityModel>();
+            enb1Mob->SetPosition(Vector(0.0, 0.0, 0.0));
+            enb2Mob->SetPosition(Vector(600.0, 0.0, 0.0));
+            ue1Mob->SetPosition(Vector(300.0, 0.0, 0.0));
+            ue2Mob->SetPosition(Vector(300.0, 1.0, 0.0));
+            enb1Node->AggregateObject(enb1Mob);
+            enb2Node->AggregateObject(enb2Mob);
+            ue1Node->AggregateObject(ue1Mob);
+            ue2Node->AggregateObject(ue2Mob);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto dlDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetLoss(enb1Mob, ue1Mob, dlLossDb, true);
+            dlLoss->SetLoss(enb2Mob, ue1Mob, dlLossDb, true);
+            dlChannel->SetPropagationDelayModel(dlDelay);
+            dlChannel->AddPropagationLossModel(dlLoss);
+
+            auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto ulDelay = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            ulLoss->SetLoss(ue1Mob, enb1Mob, ulLossDb, true);
+            ulLoss->SetLoss(ue2Mob, enb1Mob, ulLossDb, true);
+            ulChannel->SetPropagationDelayModel(ulDelay);
+            ulChannel->AddPropagationLossModel(ulLoss);
+
+            auto enb1Phy = CreateObject<NbIotEnbPhy>();
+            enb1Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb1Phy->SetCellId(1);
+            enb1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            enb1Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb1Phy->SetNoiseFigureDb(enbNfDb);
+            enb1Phy->SetMobility(enb1Mob);
+            enb1Phy->SetTxChannel(dlChannel);
+            enb1Phy->SetChannel(ulChannel);
+            enb1Phy->GetErrorModel()->AssignStreams(621);
+            enb1Phy->TraceConnectWithoutContext("RxTrace",
+                                                MakeCallback(&PhyRxTraceObserver::OnRx, &enbRxObs));
+
+            auto enb2Phy = CreateObject<NbIotEnbPhy>();
+            enb2Phy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enb2Phy->SetCellId(2);
+            enb2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            enb2Phy->SetTxPowerDbm(enbTxPowerDbm);
+            enb2Phy->SetMobility(enb2Mob);
+            enb2Phy->SetTxChannel(dlChannel);
+
+            auto ue1Phy = CreateObject<NbIotUePhy>();
+            ue1Phy->SetCellId(1);
+            ue1Phy->SetImsi(1);
+            ue1Phy->SetRnti(ue1Rnti);
+            ue1Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            ue1Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            ue1Phy->SetTxPowerDbm(ueTxPowerDbm);
+            ue1Phy->SetNoiseFigureDb(ueNfDb);
+            ue1Phy->SetMobility(ue1Mob);
+            ue1Phy->SetChannel(dlChannel);
+            ue1Phy->SetTxChannel(ulChannel);
+            ue1Phy->GetErrorModel()->AssignStreams(622);
+            ue1Phy->SetBeaconRxCallback(MakeCallback(&DlBeaconObserver::OnBeaconRx, &beaconObs));
+            ue1Phy->SetDciRxCallback(MakeCallback(&DlDciObserver::OnDciRx, &dciObs));
+            ue1Phy->SetNpdschRxCallback(MakeCallback(&DlNpdschObserver::OnNpdschRx, &npdschObs));
+            ue1Phy->TraceConnectWithoutContext("RxTrace",
+                                               MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+            auto ue2Phy = CreateObject<NbIotUePhy>();
+            ue2Phy->SetCellId(1);
+            ue2Phy->SetImsi(2);
+            ue2Phy->SetRnti(ue2Rnti);
+            ue2Phy->SetDlCenterFrequencyHz(dlFreqHz);
+            ue2Phy->SetUlCenterFrequencyHz(ulFreqHz);
+            ue2Phy->SetTxPowerDbm(ueTxPowerDbm);
+            ue2Phy->SetMobility(ue2Mob);
+            ue2Phy->SetTxChannel(ulChannel);
+
+            cleanup.Track(enb1Phy);
+            cleanup.Track(enb2Phy);
+            cleanup.Track(ue1Phy);
+            cleanup.Track(ue2Phy);
+            cleanup.Track(dlChannel);
+            cleanup.Track(ulChannel);
+
+            enb1Phy->StartOperation();
+            ue1Phy->StartOperation();
+
+            auto makeDlBurst = [&](Ptr<NbIotEnbPhy> srcEnb,
+                                   uint16_t cellId,
+                                   uint16_t rnti,
+                                   NbIotChannelType ch,
+                                   uint8_t mcs,
+                                   uint16_t reps,
+                                   Time dur) {
+                auto params = Create<NbIotSpectrumSignalParameters>();
+                params->cellId = cellId;
+                params->rnti = rnti;
+                params->channelType = ch;
+                params->scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+                params->startTone = 0;
+                params->numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+                params->mcs = mcs;
+                params->resourceIndex = 7;
+                params->repetitions = reps;
+                params->dci.format = NbIotDciFormat::DCI_N1;
+                params->dci.rnti = rnti;
+                params->duration = dur;
+                params->txPhy = srcEnb;
+                params->txAntenna = DynamicCast<AntennaModel>(srcEnb->GetAntenna());
+                params->psd = NbIotSpectrumValueHelper::CreateTxPowerSpectralDensity(
+                    dlFreqHz,
+                    NbIotSubcarrierSpacing::SCS_15_KHZ,
+                    enbTxPowerDbm,
+                    0,
+                    NB_IOT_NUM_SUBCARRIERS_15KHZ);
+                return params;
+            };
+
+            // B1a (t=10..20 ms): Serving cell 1 NPDSCH overlapped by serving cell 1 NPBCH [14..15].
+            Simulator::Schedule(MilliSeconds(10), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     ue1Rnti,
+                                     NbIotChannelType::NPDSCH,
+                                     13,
+                                     1,
+                                     MilliSeconds(10));
+                p->packet = Create<Packet>(32);
+                dlChannel->StartTx(p);
+            });
+            Simulator::Schedule(MilliSeconds(14), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     0,
+                                     NbIotChannelType::NPBCH,
+                                     0,
+                                     64,
+                                     MilliSeconds(1));
+                dlChannel->StartTx(p);
+            });
+
+            // B1b (t=40..50 ms): Serving cell 1 NPDCCH overlapped by serving cell 1 broadcast
+            // SIB31-NB NPDSCH [44..48].
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     ue1Rnti,
+                                     NbIotChannelType::NPDCCH,
+                                     0,
+                                     1,
+                                     MilliSeconds(10));
+                dlChannel->StartTx(p);
+            });
+            Simulator::Schedule(MilliSeconds(44), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     0,
+                                     NbIotChannelType::NPDSCH,
+                                     0,
+                                     1,
+                                     MilliSeconds(4));
+                p->sib31.valid = true;
+                p->sib31.payloadMode = NbIotNtnPayloadMode::NTN_REGENERATIVE;
+                p->sib31.orbitType = NbIotNtnOrbitType::LEO;
+                p->sib31.epochTime = Simulator::Now();
+                p->sib31.ulSyncValidityDuration = Seconds(10.0);
+                dlChannel->StartTx(p);
+            });
+
+            // B2 (t=80..90 ms): Serving cell 1 NPDSCH overlapped by neighbor cell 2 NPDSCH [84..88]
+            // at equal RX power -> must still suffer inter-cell interference (~-0.04 dB).
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                auto p = makeDlBurst(enb1Phy,
+                                     1,
+                                     ue1Rnti,
+                                     NbIotChannelType::NPDSCH,
+                                     13,
+                                     1,
+                                     MilliSeconds(10));
+                p->packet = Create<Packet>(32);
+                dlChannel->StartTx(p);
+            });
+            Simulator::Schedule(MilliSeconds(84), [&]() {
+                auto p = makeDlBurst(enb2Phy,
+                                     2,
+                                     2002,
+                                     NbIotChannelType::NPDSCH,
+                                     0,
+                                     1,
+                                     MilliSeconds(4));
+                dlChannel->StartTx(p);
+            });
+
+            // B3 (t=120 ms): Two different UEs in cell 1 transmit simultaneous colliding
+            // NPUSCH_F1 on the exact same 12 tones -> must still suffer intra-cell UL interference.
+            NbIotDci ulDci1;
+            ulDci1.format = NbIotDciFormat::DCI_N0;
+            ulDci1.rnti = ue1Rnti;
+            ulDci1.mcs = 13;
+            ulDci1.resourceIndex = 3;
+            ulDci1.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+            ulDci1.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+            ulDci1.startSubcarrier = 0;
+            ulDci1.repetitions = 1;
+            ulDci1.tbsBits = NbIotSpec::GetUlTbsBits(ulDci1.mcs, ulDci1.resourceIndex);
+
+            NbIotDci ulDci2 = ulDci1;
+            ulDci2.rnti = ue2Rnti;
+
+            bool ul1Sent = false;
+            bool ul2Sent = false;
+            Simulator::Schedule(MilliSeconds(120), [&]() {
+                ul1Sent = ue1Phy->SendNpuschF1(ulDci1, Create<Packet>(16));
+                ul2Sent = ue2Phy->SendNpuschF1(ulDci2, Create<Packet>(16));
+            });
+
+            Simulator::Stop(MilliSeconds(150));
+            Simulator::Run();
+
+            std::vector<PhyRxRecord> ue1Targeted;
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (rec.rnti == ue1Rnti)
+                {
+                    ue1Targeted.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(ue1Targeted.size(),
+                                  3u,
+                                  "UE1 must trace B1a NPDSCH, B1b NPDCCH, and B2 inter-cell "
+                                  "NPDSCH");
+
+            // B1a: Same-cell DL NPDSCH + NPBCH -> exact +20.0 dB SNR, decode success.
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[0].channelType,
+                                  NbIotChannelType::NPDSCH,
+                                  "Record 0 must be B1a NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[0].success,
+                                  true,
+                                  "Same-cell NPBCH overlap must not fail serving NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Targeted[0].combinedSinrDb,
+                targetSnrDb,
+                0.1,
+                "ComputeInterferenceWatts() must exclude serving-cell DL self-interference");
+            NS_TEST_EXPECT_MSG_EQ(beaconObs.events.size(),
+                                  2u,
+                                  "Initial and overlapping same-cell NPBCH bursts must decode "
+                                  "cleanly");
+            NS_TEST_EXPECT_MSG_EQ(npdschObs.successCount,
+                                  1u,
+                                  "B1a same-cell NPDSCH must decode while B2 inter-cell "
+                                  "interfered NPDSCH fails");
+
+            // B1b: Same-cell DL NPDCCH + broadcast SIB31-NB NPDSCH -> exact +20.0 dB SNR.
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[1].channelType,
+                                  NbIotChannelType::NPDCCH,
+                                  "Record 1 must be B1b NPDCCH");
+            NS_TEST_EXPECT_MSG_EQ(
+                ue1Targeted[1].success,
+                true,
+                "Same-cell broadcast NPDSCH overlap must not fail serving NPDCCH");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Targeted[1].combinedSinrDb,
+                targetSnrDb,
+                0.1,
+                "Serving-cell DL NPDCCH must experience zero self-interference");
+            NS_TEST_EXPECT_MSG_EQ(dciObs.events.size(),
+                                  1u,
+                                  "B1b NPDCCH must deliver DCI callback");
+
+            // B2: Inter-cell DL NPDSCH (cell 2 vs cell 1) -> full interference (~-0.04 dB, fail).
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[2].channelType,
+                                  NbIotChannelType::NPDSCH,
+                                  "Record 2 must be B2 inter-cell interfered NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ(ue1Targeted[2].success,
+                                  false,
+                                  "Equal-power neighbor cell 2 DL interference must fail MCS 13 "
+                                  "NPDSCH");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                ue1Targeted[2].combinedSinrDb,
+                expectedEqualInterfSinrDb,
+                0.1,
+                "Inter-cell DL co-channel interference must still be summed in "
+                "ComputeInterferenceWatts()");
+
+            // B3: Intra-cell UL overlap from two different UEs in cell 1 -> full interference.
+            NS_TEST_ASSERT_MSG_EQ(ul1Sent, true, "UE1 UL NPUSCH_F1 must start TX");
+            NS_TEST_ASSERT_MSG_EQ(ul2Sent, true, "UE2 UL NPUSCH_F1 must start TX");
+            NS_TEST_ASSERT_MSG_EQ(enbRxObs.records.size(),
+                                  2u,
+                                  "eNB must trace both colliding intra-cell UL NPUSCH_F1 bursts");
+            for (const auto& rec : enbRxObs.records)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.success,
+                                      false,
+                                      "Colliding intra-cell UL NPUSCH_F1 from two UEs must fail");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    rec.combinedSinrDb,
+                    expectedEqualInterfSinrDb,
+                    0.1,
+                    "Intra-cell UL interference between distinct UEs must remain preserved");
+            }
+        }
+
+        // Phase C: Full MAC+PHY NTN LEO 600 km E2E DL stream straddling default periodic
+        // broadcasts (501, 641, 1001, 1281, 1501, 1921, 2561 ms) + periodic SIB31-NB refresh.
+        {
+            DlTxRecorder txRec;
+            PhyRxTraceObserver ueRxObs;
+            DlSduRxObserver dlSduObs;
+            NtnTestCleanupGuard cleanup;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            NbIotHelper::InstallLeoSatelliteMobility(satNodes.Get(0), 600.0, 53.0, 0.0, 0.0);
+            NbIotHelper::InstallGroundGeocentricMobility(ueNodes.Get(0), 2.0, 2.0, 0.0);
+
+            auto ceConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::LEO);
+            // MCS 12 (sinr50=+7.0 dB), I_SF=7 (10 SF, 285 B TB), R=2 -> 20 ms NPDSCH.
+            // True LEO Rural SNR (~+18.5 dB, combined ~+21.2 dB) gives BLER ~ 0, whereas any
+            // serving-cell self-interference (<= 0 dB, combined ~+2.7 dB) causes BLER > 99.9%.
+            ceConfigs[0].npdcchRepetitions = 2;
+            ceConfigs[0].npdschRepetitions = 2;
+            ceConfigs[0].defaultDlMcs = 12;
+            ceConfigs[0].defaultDlSfIndex = 7;
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureNtn(NbIotNtnPayloadMode::NTN_REGENERATIVE,
+                                 NbIotNtnOrbitType::LEO,
+                                 "Rural",
+                                 2170.0e6,
+                                 1980.0e6,
+                                 false);
+            helper->SetCeConfigs(ceConfigs);
+            helper->SetNtnAttribute("UlSyncValidityDuration", TimeValue(Seconds(5.5)));
+            helper->SetEnbMacAttribute("HarqFeedbackDisabled", BooleanValue(true));
+
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs, enbDevs.Get(0));
+            helper->AssignStreams(enbDevs, ueDevs, 630);
+
+            auto enbDev = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            ueDev->GetMac()->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+
+            cleanup.Track(helper);
+            cleanup.Track(enbDev);
+            cleanup.Track(ueDev);
+
+            helper->GetDownlinkChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeCallback(&DlTxRecorder::OnTx, &txRec));
+            ueDev->GetPhy()->TraceConnectWithoutContext(
+                "RxTrace",
+                MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+            ueDev->GetMac()->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::OnDlSdu, &dlSduObs));
+
+            // Connect UE via initial UL SDU at t=100 ms.
+            Simulator::Schedule(MilliSeconds(100),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueDev->GetMac(),
+                                Create<Packet>(32));
+
+            // Schedule 7 DL SDUs whose 20 ms NPDSCH bursts straddle 501, 641, 1001, 1281,
+            // 1501, 1921, and 2561 ms (covering 500, 640, 1280, and 2560 ms broadcast grids).
+            constexpr uint32_t dlSduBytes = 200;
+            const std::array<uint64_t, 7> dlTimesMs = {490, 630, 990, 1270, 1490, 1910, 2550};
+            for (uint64_t tMs : dlTimesMs)
+            {
+                Simulator::Schedule(MilliSeconds(tMs),
+                                    &NbIotEnbMac::EnqueueDlSdu,
+                                    enbDev->GetMac(),
+                                    ueDev->GetImsi(),
+                                    Create<Packet>(dlSduBytes));
+            }
+
+            Simulator::Stop(Seconds(6.0));
+            Simulator::Run();
+
+            const uint16_t ueRnti = ueDev->GetMac()->GetRnti();
+            uint32_t npbchCount = 0;
+            uint32_t npbchWithSib31 = 0;
+            uint32_t sib31NpdschCount = 0;
+            for (const auto& b : txRec.bursts)
+            {
+                if (b.channelType == NbIotChannelType::NPBCH)
+                {
+                    npbchCount++;
+                    if (b.sib31Valid)
+                    {
+                        npbchWithSib31++;
+                    }
+                }
+                else if (b.channelType == NbIotChannelType::NPDSCH && b.sib31Valid)
+                {
+                    sib31NpdschCount++;
+                }
+            }
+
+            uint32_t unicastDlCount = 0;
+            double minUnicastDlSinrDb = 1e9;
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (ueRnti != 0 && rec.rnti == ueRnti &&
+                    (rec.channelType == NbIotChannelType::NPDCCH ||
+                     rec.channelType == NbIotChannelType::NPDSCH))
+                {
+                    unicastDlCount++;
+                    minUnicastDlSinrDb = std::min(minUnicastDlSinrDb, rec.combinedSinrDb);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_NE(ueRnti, 0u, "UE must complete initial RA and obtain C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(npbchWithSib31,
+                                  0u,
+                                  "E2E NTN NPBCH bursts must never carry SIB31-NB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchCount,
+                                        2u,
+                                        "E2E NTN eNB must transmit periodic NPBCH over 6.0 s");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(sib31NpdschCount,
+                                        2u,
+                                        "E2E NTN eNB must broadcast periodic SIB31-NB on NPDSCH "
+                                        "over 6.0 s");
+            NS_TEST_EXPECT_MSG_EQ(txRec.CountSameCellOverlaps(1),
+                                  0u,
+                                  "E2E serving-cell DL bursts (NPBCH, SIB31-NB NPDSCH, NPDCCH, "
+                                  "NPDSCH) must have zero temporal overlap");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(unicastDlCount,
+                                        14u,
+                                        "All 7 DL SDU NPDCCH+NPDSCH pairs must be traced");
+            NS_TEST_EXPECT_MSG_GT(minUnicastDlSinrDb,
+                                  10.0,
+                                  "No E2E unicast DL burst may suffer <= 0 dB self-interference "
+                                  "collapse across periodic broadcasts");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxPackets,
+                                  dlTimesMs.size(),
+                                  "All 7 feedback-disabled DL SDUs straddling periodic broadcasts "
+                                  "must arrive intact without self-interference drops");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxBytes,
+                                  dlTimesMs.size() * dlSduBytes,
+                                  "Reassembled E2E DL SDU byte count must match 7 * 200 bytes");
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy()->IsSib31Valid(),
+                                  true,
+                                  "Periodic SIB31-NB NPDSCH refresh must keep SIB31-NB valid at "
+                                  "t=6.0 s (beyond 5.5 s UlSyncValidityDuration)");
+            NS_TEST_EXPECT_MSG_GT(ueDev->GetPhy()->GetCachedSib31().epochTime,
+                                  MilliSeconds(100),
+                                  "Cached SIB31-NB epoch must advance via periodic NPDSCH refresh");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifySib31OnNpdschAndNpbchClean();
+        VerifyUePhySib31ChannelGatingErrorModelAndHarqIsolation();
+        VerifyNoServingCellDlSelfInterferenceAndTxSerialization();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for Rel-17 NB-IoT NTN geometry, timing, Doppler, and payload models.
  */
 class NbIotNtnModelTestSuite : public TestSuite
@@ -1241,6 +2925,8 @@ class NbIotNtnModelTestSuite : public TestSuite
         AddTestCase(new NbIotNtnLeoModelTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotNtnGeoModelTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotNtnDlAfcTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new NbIotSib31NpdschAndDlSelfInterferenceTestCase(),
+                    TestCase::Duration::QUICK);
     }
 };
 

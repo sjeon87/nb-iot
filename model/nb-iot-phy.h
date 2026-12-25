@@ -23,6 +23,8 @@
 
 #include <cstdint>
 #include <list>
+#include <utility>
+#include <vector>
 
 namespace ns3
 {
@@ -260,6 +262,11 @@ class NbIotPhy : public SpectrumPhy
     /**
      * @brief Compute overlapping co-channel interference power (W) from other active bursts.
      *
+     * Same-cell downlink channels (NPSS/NSSS, NPBCH, NPDCCH, NPDSCH) are orthogonally
+     * multiplexed on the serving cell's 180 kHz carrier (3GPP TS 36.211 Sec. 10.2) and are
+     * excluded from intra-cell self-interference, while inter-cell DL and intra-cell UL bursts
+     * are summed as co-channel interferers.
+     *
      * @param target Reception being evaluated.
      * @return Total interfering power in Watts over target's active bands.
      */
@@ -306,8 +313,9 @@ class NbIotPhy : public SpectrumPhy
  * @ingroup nb-iot
  * @brief NB-IoT eNB (Terrestrial or NTN Satellite/Gateway) physical layer.
  *
- * Transmits DL channels (NPBCH/SIB31-NB, NPDCCH, NPDSCH) on the DL channel and receives UL
- * channels (NPRACH, NPUSCH Format 1, NPUSCH Format 2) on the UL channel.
+ * Transmits DL channels (NPBCH for MIB-NB, NPDSCH for SIB31-NB SI and DL-SCH data, and NPDCCH)
+ * on the DL channel using non-overlapping TDM serialization, and receives UL channels (NPRACH,
+ * NPUSCH Format 1, NPUSCH Format 2) on the UL channel.
  *
  * In NTN Transparent mode, GetMobility() returns the satellite mobility for service-link
  * propagation/pathloss, while feeder-link one-way delay is explicitly applied on both DL TX
@@ -347,7 +355,8 @@ class NbIotEnbPhy : public NbIotPhy
     void SetUlCenterFrequencyHz(double freqHz) override;
 
     /**
-     * @brief Initialize spectrum models and start periodic NPBCH/SIB31-NB beacon broadcast.
+     * @brief Initialize spectrum models and start periodic NPBCH (MIB-NB) and NTN SIB31-NB
+     * (broadcast NPDSCH) transmissions.
      */
     void StartOperation();
 
@@ -368,9 +377,35 @@ class NbIotEnbPhy : public NbIotPhy
     void SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet);
 
     /**
-     * @brief Broadcast NPBCH / SIB31-NB reference and ephemeris beacon immediately.
+     * @brief Broadcast NPBCH (MIB-NB / NRSRP reference) and, in NTN mode, a separate
+     * non-overlapping SIB31-NB System Information burst on broadcast NPDSCH.
      */
     void SendBroadcastBeacon();
+
+    /**
+     * @brief Broadcast Rel-17 NTN SIB31-NB System Information on NPDSCH (SI-RNTI) per 3GPP
+     * TS 36.331 when NTN mode is enabled.
+     */
+    void SendSib31();
+
+    /**
+     * @brief Find the earliest eNB submission time at or after earliestStart for which a DL
+     * transmission of the given duration does not overlap any already-booked PHY DL air slots.
+     *
+     * @param earliestStart Earliest candidate submission time at eNB MAC.
+     * @param duration Required DL window duration.
+     * @return Earliest collision-free submission time at eNB MAC.
+     */
+    Time FindNextFreeDlTime(Time earliestStart, Time duration) const;
+
+    /**
+     * @brief Record a MAC-scheduled DL window so periodic broadcasts defer around active
+     * [NPDCCH, k0, NPDSCH] reservations instead of splitting them.
+     *
+     * @param startTime Reserved DL window start time at eNB MAC.
+     * @param endTime Reserved DL window end time at eNB MAC.
+     */
+    void ReserveMacDlWindow(Time startTime, Time endTime);
 
     /// Callback invoked when an NPRACH preamble is successfully detected.
     /// Args: (imsi, preambleId, ceLevel, sinrDb, residualTimingErrorUs)
@@ -417,8 +452,27 @@ class NbIotEnbPhy : public NbIotPhy
 
   private:
     /**
-     * @brief Dispatch a prepared DL burst onto m_txChannel (called immediately or after feeder
-     * delay in NTN Transparent mode).
+     * @brief Serialize a prepared DL burst onto the next non-overlapping air-time slot on
+     * m_txChannel (accounting for Transparent mode feeder delay when applicable).
+     *
+     * @param params Prepared DL signal parameters.
+     * @param respectMacReservations If true, also avoid overlapping MAC-reserved DL windows.
+     */
+    void EnqueueDlTx(Ptr<NbIotSpectrumSignalParameters> params, bool respectMacReservations);
+
+    /**
+     * @brief Find the earliest air-time start >= earliestStart where [start, start + duration)
+     * does not overlap booked DL air slots (and optionally MAC-reserved DL windows).
+     *
+     * @param earliestStart Earliest candidate air-time start.
+     * @param duration Burst or window duration.
+     * @param respectMacReservations Whether to avoid MAC-reserved DL windows as well.
+     * @return Earliest collision-free air-time start.
+     */
+    Time FindFreeAirSlot(Time earliestStart, Time duration, bool respectMacReservations) const;
+
+    /**
+     * @brief Dispatch a prepared DL burst onto m_txChannel at its serialized air-time slot.
      * @param params Prepared DL signal parameters.
      */
     void DispatchDlTx(Ptr<NbIotSpectrumSignalParameters> params);
@@ -430,7 +484,12 @@ class NbIotEnbPhy : public NbIotPhy
     void EndRx(uint64_t rxId);
 
     /**
-     * @brief Schedule the next periodic NPBCH/SIB31-NB beacon.
+     * @brief Periodic timer handler that triggers broadcast transmission and reschedules.
+     */
+    void OnBeaconTimer();
+
+    /**
+     * @brief Schedule the next periodic NPBCH (and NTN SIB31-NB) broadcast.
      */
     void ScheduleNextBeacon();
 
@@ -473,11 +532,16 @@ class NbIotEnbPhy : public NbIotPhy
      */
     void DeliverNpuschF2ToMac(uint16_t rnti, uint8_t harqId, bool ack, bool success);
 
-    Time m_beaconPeriod;                            ///< NPBCH/SIB31-NB broadcast interval
+    Time m_beaconPeriod;                            ///< Periodic NPBCH (MIB-NB) TTI interval
     uint16_t m_npbchRepetitions;                    ///< NPBCH repetitions per 640 ms TTI
+    uint16_t m_sib31Repetitions;                    ///< Broadcast SIB31-NB NPDSCH repetitions
     bool m_nprachCaptureEnabled;                    ///< Allow capture effect on NPRACH collisions
     bool m_operationStarted;                        ///< Guard against double StartOperation
-    EventId m_beaconEvent;                          ///< Periodic beacon timer
+    EventId m_beaconEvent;                          ///< Periodic broadcast timer
+    std::vector<std::pair<Time, Time>> m_dlAirSlots; ///< Booked DL air-time intervals [start, end)
+    std::vector<std::pair<Time, Time>>
+        m_macReservedSlots;                         ///< MAC-reserved DL air-time intervals
+    std::vector<EventId> m_pendingDlTxEvents;       ///< Pending serialized DL DispatchDlTx events
     uint64_t m_nprachCollisions;                    ///< Cumulative NPRACH collisions
 
     NprachRxCallback m_nprachRxCb;                  ///< MAC NPRACH RX callback
@@ -650,8 +714,8 @@ class NbIotUePhy : public NbIotPhy
      */
     NbIotNtnLinkMetrics GetLastNtnMetrics() const;
 
-    /// Callback invoked when NPBCH/SIB31-NB beacon is received.
-    /// Args: (cellId, rsrpDbm, sib31, visible)
+    /// Callback invoked when an NPBCH (MIB-NB / NRSRP) beacon is received.
+    /// Args: (cellId, rsrpDbm, sib31 [always invalid on NPBCH], visible)
     typedef Callback<void, uint16_t, double, NbIotSib31Ntn, bool> BeaconRxCallback;
 
     /// Callback invoked when an NPDCCH DCI is decoded.
