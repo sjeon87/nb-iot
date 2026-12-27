@@ -804,15 +804,9 @@ NbIotEnbPhy::SendSib31()
     EnqueueDlTx(params, true);
 }
 
-void
-NbIotEnbPhy::SendNpdcch(const NbIotDci& dci, uint16_t repetitions)
+Ptr<NbIotSpectrumSignalParameters>
+NbIotEnbPhy::CreateNpdcchSignalParams(const NbIotDci& dci, uint16_t repetitions)
 {
-    NS_LOG_FUNCTION(this << dci.rnti << repetitions);
-    if (!m_txChannel)
-    {
-        return;
-    }
-
     const uint16_t rep = std::max<uint16_t>(1, repetitions);
     auto params = Create<NbIotSpectrumSignalParameters>();
     params->cellId = m_cellId;
@@ -832,19 +826,12 @@ NbIotEnbPhy::SendNpdcch(const NbIotDci& dci, uint16_t repetitions)
         m_txPowerDbm,
         0,
         NB_IOT_NUM_SUBCARRIERS_15KHZ);
-
-    EnqueueDlTx(params, false);
+    return params;
 }
 
-void
-NbIotEnbPhy::SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet)
+Ptr<NbIotSpectrumSignalParameters>
+NbIotEnbPhy::CreateNpdschSignalParams(const NbIotDci& dci, Ptr<Packet> packet)
 {
-    NS_LOG_FUNCTION(this << dci.rnti << dci.mcs << dci.repetitions);
-    if (!m_txChannel)
-    {
-        return;
-    }
-
     const double durMs = NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
     auto params = Create<NbIotSpectrumSignalParameters>();
     params->cellId = m_cellId;
@@ -870,8 +857,163 @@ NbIotEnbPhy::SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet)
         m_txPowerDbm,
         0,
         NB_IOT_NUM_SUBCARRIERS_15KHZ);
+    return params;
+}
 
-    EnqueueDlTx(params, false);
+Time
+NbIotEnbPhy::GetCurrentFeederOneWayDelay() const
+{
+    return (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+               ? m_ntnModel->ComputeFeederOneWayDelay()
+               : Seconds(0);
+}
+
+void
+NbIotEnbPhy::PruneExpiredMacReservations(Time cutoff)
+{
+    m_macReservedSlots.erase(
+        std::remove_if(m_macReservedSlots.begin(),
+                       m_macReservedSlots.end(),
+                       [cutoff](const MacDlReservation& res) { return res.airEnd <= cutoff; }),
+        m_macReservedSlots.end());
+}
+
+void
+NbIotEnbPhy::InsertMacReservation(const MacDlReservation& reservation)
+{
+    auto pos = std::lower_bound(m_macReservedSlots.begin(),
+                                m_macReservedSlots.end(),
+                                reservation.airStart,
+                                [](const MacDlReservation& r, Time t) { return r.airStart < t; });
+    m_macReservedSlots.insert(pos, reservation);
+}
+
+std::optional<Time>
+NbIotEnbPhy::FindLockedFeederDelay(Time macStart, Time duration) const
+{
+    for (const auto& res : m_macReservedSlots)
+    {
+        if (macStart >= res.macStart && macStart + duration <= res.macEnd)
+        {
+            return res.feederDelay;
+        }
+    }
+    return std::nullopt;
+}
+
+void
+NbIotEnbPhy::ScheduleDlDispatch(Ptr<NbIotSpectrumSignalParameters> params,
+                                Time airStart,
+                                Time now,
+                                bool deferZeroDelay)
+{
+    m_pendingDlTxEvents.erase(std::remove_if(m_pendingDlTxEvents.begin(),
+                                             m_pendingDlTxEvents.end(),
+                                             [](const EventId& ev) { return !ev.IsPending(); }),
+                              m_pendingDlTxEvents.end());
+
+    const Time delay = std::max(Seconds(0), airStart - now);
+    if (delay > Seconds(0) || deferZeroDelay)
+    {
+        m_pendingDlTxEvents.push_back(
+            Simulator::Schedule(delay, &NbIotEnbPhy::DispatchDlTx, this, params));
+    }
+    else
+    {
+        DispatchDlTx(params);
+    }
+}
+
+void
+NbIotEnbPhy::SendNpdcch(const NbIotDci& dci, uint16_t repetitions)
+{
+    NS_LOG_FUNCTION(this << dci.rnti << repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    EnqueueDlTx(CreateNpdcchSignalParams(dci, repetitions), false);
+}
+
+void
+NbIotEnbPhy::SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet)
+{
+    NS_LOG_FUNCTION(this << dci.rnti << dci.mcs << dci.repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    EnqueueDlTx(CreateNpdschSignalParams(dci, packet), false);
+}
+
+void
+NbIotEnbPhy::ScheduleNpdcch(Time txStart, const NbIotDci& dci, uint16_t repetitions)
+{
+    NS_LOG_FUNCTION(this << txStart << dci.rnti << repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    PruneExpiredSlots(m_dlAirSlots, now);
+    PruneExpiredMacReservations(now);
+
+    auto pdcchParams = CreateNpdcchSignalParams(dci, repetitions);
+    const Time clampedStart = std::max(txStart, now);
+    const Time feederDelay = GetCurrentFeederOneWayDelay();
+    const Time earliestAir = clampedStart + feederDelay;
+
+    const Time airStart = FindFreeAirSlot(earliestAir, pdcchParams->duration, true);
+    InsertSortedSlot(m_dlAirSlots, airStart, airStart + pdcchParams->duration);
+
+    ScheduleDlDispatch(pdcchParams, airStart, now, true);
+}
+
+void
+NbIotEnbPhy::ScheduleDlPair(Time txStart,
+                            const NbIotDci& dci,
+                            uint16_t pdcchRepetitions,
+                            Ptr<Packet> pdschPacket)
+{
+    NS_LOG_FUNCTION(this << txStart << dci.rnti << pdcchRepetitions << dci.mcs << dci.repetitions);
+    if (!m_txChannel)
+    {
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    PruneExpiredSlots(m_dlAirSlots, now);
+    PruneExpiredMacReservations(now);
+
+    auto pdcchParams = CreateNpdcchSignalParams(dci, pdcchRepetitions);
+    auto pdschParams = CreateNpdschSignalParams(dci, pdschPacket);
+
+    const Time k0 = MilliSeconds(std::max<uint32_t>(4, dci.schedulingDelayMs));
+    const Time totalDur = pdcchParams->duration + k0 + pdschParams->duration;
+    const Time clampedStart = std::max(txStart, now);
+    const Time feederDelay = GetCurrentFeederOneWayDelay();
+    const Time earliestAir = clampedStart + feederDelay;
+
+    // Atomically book NPDCCH and NPDSCH air slots under a single feeder-delay epoch so
+    // Transparent NTN feeder-link drift and intervening broadcasts never split the pair past
+    // the k0 timing window (3GPP TS 36.213 Sec. 16.4.1 / TR 36.763 Sec. 6.2.1).
+    const Time pairAirStart = FindFreeAirSlot(earliestAir, totalDur, true);
+    const Time pdcchAirEnd = pairAirStart + pdcchParams->duration;
+    const Time pdschAirStart = pdcchAirEnd + k0;
+    const Time pdschAirEnd = pdschAirStart + pdschParams->duration;
+
+    InsertSortedSlot(m_dlAirSlots, pairAirStart, pdcchAirEnd);
+    InsertSortedSlot(m_dlAirSlots, pdschAirStart, pdschAirEnd);
+
+    const Time macStart =
+        (pairAirStart >= feederDelay) ? (pairAirStart - feederDelay) : clampedStart;
+    InsertMacReservation({macStart, macStart + totalDur, pairAirStart, pdschAirEnd, feederDelay});
+
+    ScheduleDlDispatch(pdcchParams, pairAirStart, now, true);
+    ScheduleDlDispatch(pdschParams, pdschAirStart, now, true);
 }
 
 Time
@@ -902,15 +1044,15 @@ NbIotEnbPhy::FindFreeAirSlot(Time earliestStart,
         }
         if (respectMacReservations)
         {
-            for (const auto& slot : m_macReservedSlots)
+            for (const auto& res : m_macReservedSlots)
             {
-                if (slot.second <= candidate)
+                if (res.airEnd <= candidate)
                 {
                     continue;
                 }
-                if (slot.first < candidate + duration)
+                if (res.airStart < candidate + duration)
                 {
-                    candidate = slot.second;
+                    candidate = res.airEnd;
                     moved = true;
                 }
                 else
@@ -928,13 +1070,10 @@ NbIotEnbPhy::FindNextFreeDlTime(Time earliestStart, Time duration) const
 {
     const Time now = Simulator::Now();
     const Time clampedStart = std::max(earliestStart, now);
-    const Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
+    const Time feederDelay = GetCurrentFeederOneWayDelay();
 
     const Time airCandidate = clampedStart + feederDelay;
-    const Time freeAir = FindFreeAirSlot(airCandidate, duration, false);
+    const Time freeAir = FindFreeAirSlot(airCandidate, duration, true);
     if (freeAir <= feederDelay)
     {
         return clampedStart;
@@ -950,12 +1089,10 @@ NbIotEnbPhy::ReserveMacDlWindow(Time startTime, Time endTime)
         return;
     }
     const Time now = Simulator::Now();
-    const Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
-    PruneExpiredSlots(m_macReservedSlots, now);
-    InsertSortedSlot(m_macReservedSlots, startTime + feederDelay, endTime + feederDelay);
+    const Time feederDelay = GetCurrentFeederOneWayDelay();
+    PruneExpiredMacReservations(now);
+    InsertMacReservation(
+        {startTime, endTime, startTime + feederDelay, endTime + feederDelay, feederDelay});
 }
 
 void
@@ -969,32 +1106,24 @@ NbIotEnbPhy::EnqueueDlTx(Ptr<NbIotSpectrumSignalParameters> params, bool respect
 
     const Time now = Simulator::Now();
     PruneExpiredSlots(m_dlAirSlots, now);
-    PruneExpiredSlots(m_macReservedSlots, now);
+    PruneExpiredMacReservations(now);
 
-    const Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
+    Time feederDelay = GetCurrentFeederOneWayDelay();
+    if (!respectMacReservations && m_ntnModel &&
+        m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
+    {
+        if (const auto lockedFeeder = FindLockedFeederDelay(now, params->duration);
+            lockedFeeder.has_value())
+        {
+            feederDelay = lockedFeeder.value();
+        }
+    }
 
     const Time earliestAir = now + feederDelay;
     const Time txStart = FindFreeAirSlot(earliestAir, params->duration, respectMacReservations);
     InsertSortedSlot(m_dlAirSlots, txStart, txStart + params->duration);
 
-    m_pendingDlTxEvents.erase(std::remove_if(m_pendingDlTxEvents.begin(),
-                                             m_pendingDlTxEvents.end(),
-                                             [](const EventId& ev) { return !ev.IsPending(); }),
-                              m_pendingDlTxEvents.end());
-
-    const Time delay = txStart - now;
-    if (delay > Seconds(0))
-    {
-        m_pendingDlTxEvents.push_back(
-            Simulator::Schedule(delay, &NbIotEnbPhy::DispatchDlTx, this, params));
-    }
-    else
-    {
-        DispatchDlTx(params);
-    }
+    ScheduleDlDispatch(params, txStart, now, false);
 }
 
 void
@@ -1175,10 +1304,7 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
     m_rxTrace(m_cellId, p->rnti, p->channelType, combinedSinrDb, bler, success);
 
     // Apply feeder link delay in Transparent mode before delivering to ground eNB MAC
-    const Time feederDelay =
-        (m_ntnModel && m_ntnModel->GetPayloadMode() == NbIotNtnPayloadMode::NTN_TRANSPARENT)
-            ? m_ntnModel->ComputeFeederOneWayDelay()
-            : Seconds(0);
+    const Time feederDelay = GetCurrentFeederOneWayDelay();
 
     if (p->channelType == NbIotChannelType::NPRACH)
     {

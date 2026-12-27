@@ -722,10 +722,6 @@ NbIotEnbMac::ReserveDlSlot(UeContext* ueCtx,
         }
     }
 
-    if (m_phy)
-    {
-        m_phy->ReserveMacDlWindow(txStart, txStart + dur);
-    }
     m_dlBusyUntil = txStart + dur + MilliSeconds(1);
     return txStart;
 }
@@ -774,12 +770,7 @@ NbIotEnbMac::ScheduleDlTransmission(UeContext& ueCtx,
                                              totalDlMs,
                                              hasHarqAck ? k1Ms : 0.0,
                                              hasHarqAck ? ackWindowMs : 0.0);
-    const Time now = Simulator::Now();
-    const Time delayToPdcch = std::max(Seconds(0), txStart - now);
-    const Time delayToPdsch = delayToPdcch + MilliSeconds(pdcchDurMs + k0Ms);
-
-    Simulator::Schedule(delayToPdcch, &NbIotEnbPhy::SendNpdcch, m_phy, dci, pdcchRep);
-    Simulator::Schedule(delayToPdsch, &NbIotEnbPhy::SendNpdsch, m_phy, dci, macPdu->Copy());
+    m_phy->ScheduleDlPair(txStart, dci, pdcchRep, macPdu->Copy());
 
     // If HARQ-ACK feedback is enabled (and not RAR/Msg4 control), predict UE's NPUSCH F2 TX window
     if (hasHarqAck)
@@ -1426,18 +1417,14 @@ NbIotEnbMac::SendPaging(uint64_t imsi, uint32_t attempt)
         return;
     }
 
-    const double pdcchDurMs = static_cast<double>(ceCfg.npdcchRepetitions);
+    const uint16_t pdcchRep = std::max<uint16_t>(1, ceCfg.npdcchRepetitions);
+    const double pdcchDurMs = static_cast<double>(pdcchRep) * NB_IOT_SUBFRAME_MS;
+    const double k0Ms = static_cast<double>(std::max<uint32_t>(4, pageDci.schedulingDelayMs));
     const double pdschDurMs =
         NbIotSpec::GetNpdschDurationMs(pageDci.resourceIndex, pageDci.repetitions);
-    const Time txStart = ReserveDlSlot(nullptr, pdcchDurMs + 4.0 + pdschDurMs);
-    const Time delay = std::max(Seconds(0), txStart - Simulator::Now());
+    const Time txStart = ReserveDlSlot(nullptr, pdcchDurMs + k0Ms + pdschDurMs);
 
-    Simulator::Schedule(delay, &NbIotEnbPhy::SendNpdcch, m_phy, pageDci, ceCfg.npdcchRepetitions);
-    Simulator::Schedule(delay + MilliSeconds(pdcchDurMs + 4.0),
-                        &NbIotEnbPhy::SendNpdsch,
-                        m_phy,
-                        pageDci,
-                        pagePkt);
+    m_phy->ScheduleDlPair(txStart, pageDci, pdcchRep, pagePkt);
 
     if (attempt + 1 < 12 && m_pagingRetryInterval > Seconds(0))
     {
@@ -1569,11 +1556,7 @@ NbIotEnbMac::ScheduleUlGrant(UeContext& ueCtx, uint8_t harqId, bool isRetx)
     AddUeUlWindow(ueCtx,
                   expectedUlStart,
                   expectedUlStart + MilliSeconds(ulDurMs + NB_IOT_HD_FDD_SWITCH_MS + 2.0));
-    Simulator::Schedule(std::max(Seconds(0), dciStart - now),
-                        &NbIotEnbPhy::SendNpdcch,
-                        m_phy,
-                        dci,
-                        pdcchReps);
+    m_phy->ScheduleNpdcch(dciStart, dci, pdcchReps);
 }
 
 void
