@@ -4718,7 +4718,8 @@ class NbIotUeDlInterfererPreservationTestCase : public TestCase
         dci.schedulingDelayMs = schedulingDelayMs;
         dci.harqProcessId = harqId;
         dci.ndi = ndi;
-        dci.harqFeedbackDisabled = true;
+        // Terrestrial feedback-enabled DL-SCH so DlHarqSpy validates soft-buffer isolation.
+        dci.harqFeedbackDisabled = false;
         dci.tbsBits = NbIotSpec::GetDlTbsBits(mcs, iSf);
         return dci;
     }

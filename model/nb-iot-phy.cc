@@ -2077,13 +2077,17 @@ NbIotUePhy::EndRx(uint64_t rxId)
         }
     }
 
-    // Only unicast DL-SCH data TBs addressed to this UE's C-RNTI participate in DL HARQ
-    // Chase combining; RAR, Msg4, Paging (DCI_N2), and broadcast SI bursts must not pollute
-    // data HARQ soft buffers (3GPP TS 36.321 Sec. 5.3.1).
-    const bool isDlDataHarq = (p->channelType == NbIotChannelType::NPDSCH) && !isBroadcastSib31 &&
-                              (p->dci.format == NbIotDciFormat::DCI_N1) && !p->dci.isRar &&
-                              !p->dci.isMsg4 && (p->rnti != 0) && (p->rnti != NB_IOT_SI_RNTI) &&
-                              (m_rnti != 0) && (p->rnti == m_rnti);
+    // Only feedback-enabled unicast DL-SCH data TBs addressed to this UE's C-RNTI participate in
+    // DL HARQ Chase combining; RAR, Msg4, Paging (DCI_N2), broadcast SI bursts (3GPP TS 36.321
+    // Sec. 5.3.1), and Rel-17 NTN feedback-disabled DL grants (3GPP TS 36.321 Sec. 5.3.2.2 /
+    // TR 36.763 Sec. 6.2.2) carry only new TBs without retransmissions and must not read or mutate
+    // data HARQ soft buffers.
+    const bool isUnicastDlData = (p->channelType == NbIotChannelType::NPDSCH) &&
+                                 !isBroadcastSib31 && (p->dci.format == NbIotDciFormat::DCI_N1) &&
+                                 !p->dci.isRar && !p->dci.isMsg4 && (p->rnti != 0) &&
+                                 (p->rnti != NB_IOT_SI_RNTI) && (m_rnti != 0) &&
+                                 (p->rnti == m_rnti);
+    const bool isDlDataHarq = isUnicastDlData && !p->dci.harqFeedbackDisabled;
 
     double priorSinrLin = 0.0;
     if (isDlDataHarq && !m_getDlHarqSinrCb.IsNull())
@@ -2139,7 +2143,7 @@ NbIotUePhy::EndRx(uint64_t rxId)
     }
     else if (p->channelType == NbIotChannelType::NPDSCH)
     {
-        if (!m_npdschRxCb.IsNull() && (isDlDataHarq || success))
+        if (!m_npdschRxCb.IsNull() && (isUnicastDlData || success))
         {
             Ptr<Packet> pkt = (success && p->packet) ? p->packet->Copy() : nullptr;
             m_npdschRxCb(p->harqProcessId, p->ndi, pkt, success, combinedSinrDb);
