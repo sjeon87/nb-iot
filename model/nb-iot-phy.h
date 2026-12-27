@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -398,6 +399,35 @@ class NbIotEnbPhy : public NbIotPhy
     void SendNpdsch(const NbIotDci& dci, Ptr<Packet> packet);
 
     /**
+     * @brief Atomically reserve and schedule a downlink NPDCCH DCI burst at or after txStart
+     * under a single feeder-delay epoch.
+     *
+     * @param txStart Earliest candidate submission time at eNB MAC.
+     * @param dci DCI structure to transmit.
+     * @param repetitions NPDCCH repetition factor R.
+     */
+    void ScheduleNpdcch(Time txStart, const NbIotDci& dci, uint16_t repetitions);
+
+    /**
+     * @brief Atomically reserve and schedule a paired [NPDCCH, k0, NPDSCH] downlink transmission
+     * at or after txStart under a single feeder-delay epoch (3GPP TS 36.213 Sec. 16.4.1 / TR
+     * 36.763 Sec. 6.2.1).
+     *
+     * Books both the NPDCCH and NPDSCH air slots together and protects the combined
+     * [NPDCCH, k0, NPDSCH] window against intervening broadcasts so Transparent NTN feeder-delay
+     * drift never splits NPDSCH from its NPDCCH k0 timing contract.
+     *
+     * @param txStart Earliest candidate submission time at eNB MAC.
+     * @param dci Associated DL scheduling DCI assignment.
+     * @param pdcchRepetitions NPDCCH repetition factor R.
+     * @param pdschPacket MAC PDU packet carried on NPDSCH.
+     */
+    void ScheduleDlPair(Time txStart,
+                        const NbIotDci& dci,
+                        uint16_t pdcchRepetitions,
+                        Ptr<Packet> pdschPacket);
+
+    /**
      * @brief Broadcast NPBCH (MIB-NB / NRSRP reference) and, in NTN mode, a separate
      * non-overlapping SIB31-NB System Information burst on broadcast NPDSCH.
      */
@@ -411,7 +441,8 @@ class NbIotEnbPhy : public NbIotPhy
 
     /**
      * @brief Find the earliest eNB submission time at or after earliestStart for which a DL
-     * transmission of the given duration does not overlap any already-booked PHY DL air slots.
+     * transmission of the given duration does not overlap any already-booked PHY DL air slots
+     * or MAC-reserved DL windows.
      *
      * @param earliestStart Earliest candidate submission time at eNB MAC.
      * @param duration Required DL window duration.
@@ -420,8 +451,9 @@ class NbIotEnbPhy : public NbIotPhy
     Time FindNextFreeDlTime(Time earliestStart, Time duration) const;
 
     /**
-     * @brief Record a MAC-scheduled DL window so periodic broadcasts defer around active
-     * [NPDCCH, k0, NPDSCH] reservations instead of splitting them.
+     * @brief Record a MAC-scheduled DL window with a locked Transparent NTN feeder-delay epoch
+     * so periodic broadcasts defer around active [NPDCCH, k0, NPDSCH] reservations and subsequent
+     * SendNpdcch()/SendNpdsch() calls inside the window remain aligned with the reserved air slot.
      *
      * @param startTime Reserved DL window start time at eNB MAC.
      * @param endTime Reserved DL window end time at eNB MAC.
@@ -472,6 +504,83 @@ class NbIotEnbPhy : public NbIotPhy
     typedef void (*NprachCollisionTracedCallback)(uint16_t cellId, uint32_t preambleId);
 
   private:
+    /**
+     * @brief MAC-reserved DL window pairing eNB MAC timestamps with their booked air-time epoch.
+     */
+    struct MacDlReservation
+    {
+        Time macStart{Seconds(0)};    ///< Reserved window start in eNB MAC time
+        Time macEnd{Seconds(0)};      ///< Reserved window end in eNB MAC time
+        Time airStart{Seconds(0)};    ///< Reserved window start on the DL air interface
+        Time airEnd{Seconds(0)};      ///< Reserved window end on the DL air interface
+        Time feederDelay{Seconds(0)}; ///< Feeder one-way delay epoch locked at reservation time
+    };
+
+    /**
+     * @brief Build signal parameters for a downlink NPDCCH DCI burst.
+     *
+     * @param dci DCI structure to transmit.
+     * @param repetitions NPDCCH repetition factor R.
+     * @return Prepared NPDCCH signal parameters.
+     */
+    Ptr<NbIotSpectrumSignalParameters> CreateNpdcchSignalParams(const NbIotDci& dci,
+                                                                uint16_t repetitions);
+
+    /**
+     * @brief Build signal parameters for a downlink NPDSCH transport block burst.
+     *
+     * @param dci Associated DL DCI assignment.
+     * @param packet MAC PDU packet.
+     * @return Prepared NPDSCH signal parameters.
+     */
+    Ptr<NbIotSpectrumSignalParameters> CreateNpdschSignalParams(const NbIotDci& dci,
+                                                                Ptr<Packet> packet);
+
+    /**
+     * @brief Compute current Transparent NTN one-way feeder-link delay (0 in terrestrial or
+     * Regenerative NTN mode).
+     *
+     * @return Current feeder-link one-way delay.
+     */
+    Time GetCurrentFeederOneWayDelay() const;
+
+    /**
+     * @brief Prune expired MAC DL reservations whose air-time end is at or before cutoff.
+     *
+     * @param cutoff Time threshold; reservations with airEnd <= cutoff are removed.
+     */
+    void PruneExpiredMacReservations(Time cutoff);
+
+    /**
+     * @brief Insert a MAC DL reservation into m_macReservedSlots sorted by airStart.
+     *
+     * @param reservation MAC DL reservation to insert.
+     */
+    void InsertMacReservation(const MacDlReservation& reservation);
+
+    /**
+     * @brief Look up a locked feeder-delay epoch for a MAC-scheduled DL burst whose eNB MAC
+     * interval [macStart, macStart + duration] lies within an active MacDlReservation.
+     *
+     * @param macStart Candidate burst start time at eNB MAC.
+     * @param duration Burst duration.
+     * @return Locked feeder-link one-way delay if covered by a reservation, else std::nullopt.
+     */
+    std::optional<Time> FindLockedFeederDelay(Time macStart, Time duration) const;
+
+    /**
+     * @brief Schedule or immediately invoke DispatchDlTx for a booked air-time slot.
+     *
+     * @param params Prepared DL signal parameters.
+     * @param airStart Booked air-time start timestamp.
+     * @param now Current simulation timestamp.
+     * @param deferZeroDelay If true, schedule zero-delay dispatch asynchronously on Simulator.
+     */
+    void ScheduleDlDispatch(Ptr<NbIotSpectrumSignalParameters> params,
+                            Time airStart,
+                            Time now,
+                            bool deferZeroDelay);
+
     /**
      * @brief Serialize a prepared DL burst onto the next non-overlapping air-time slot on
      * m_txChannel (accounting for Transparent mode feeder delay when applicable).
@@ -560,8 +669,8 @@ class NbIotEnbPhy : public NbIotPhy
     bool m_operationStarted;                        ///< Guard against double StartOperation
     EventId m_beaconEvent;                          ///< Periodic broadcast timer
     std::vector<std::pair<Time, Time>> m_dlAirSlots; ///< Booked DL air-time intervals [start, end)
-    std::vector<std::pair<Time, Time>>
-        m_macReservedSlots;                         ///< MAC-reserved DL air-time intervals
+    std::vector<MacDlReservation>
+        m_macReservedSlots; ///< MAC-reserved DL windows with locked feeder-delay epochs
     std::vector<EventId> m_pendingDlTxEvents;       ///< Pending serialized DL DispatchDlTx events
     uint64_t m_nprachCollisions;                    ///< Cumulative NPRACH collisions
 

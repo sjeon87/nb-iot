@@ -18,6 +18,7 @@
 #include "ns3/nb-iot-net-device.h"
 #include "ns3/nb-iot-ntn-model.h"
 #include "ns3/nb-iot-phy.h"
+#include "ns3/nb-iot-rrc.h"
 #include "ns3/nb-iot-spectrum-signal-parameters.h"
 #include "ns3/nb-iot-spectrum-value-helper.h"
 #include "ns3/node.h"
@@ -6182,6 +6183,1325 @@ class NbIotUeDlInterfererPreservationTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify Transparent NTN receding-pass feeder-delay drift never splits reserved
+ * [NPDCCH, k0, NPDSCH] DL slots past the 3GPP TS 36.213 Sec. 16.4.1 k0 timing window across
+ * LEO/MEO DL-SCH data (CE0 and CE2), RAR, Msg4, Paging, and cascading back-to-back MAC DL bursts.
+ */
+class NbIotNtnTransparentFeederDriftDlSlotTestCase : public TestCase
+{
+  public:
+    NbIotNtnTransparentFeederDriftDlSlotTestCase()
+        : TestCase("NB-IoT NTN Transparent receding-pass feeder-delay drift DL k0 slot integrity")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured over-the-air DL burst with DCI metadata for NPDCCH/NPDSCH k0 pairing checks.
+     */
+    struct DlDciAirBurst
+    {
+        Time txStart{Seconds(0)};                               ///< Air TX start time
+        Time txEnd{Seconds(0)};                                 ///< Air TX end time
+        Time duration{Seconds(0)};                              ///< Burst duration
+        uint16_t cellId{0};                                     ///< Source cell ID
+        uint16_t rnti{0};                                       ///< Target or broadcast RNTI
+        NbIotChannelType channelType{NbIotChannelType::NPDSCH}; ///< Physical channel type
+        NbIotDci dci{};                                         ///< Carried or associated DCI
+        bool sib31Valid{false};                                 ///< True if SIB31-NB broadcast
+    };
+
+    /**
+     * @brief Passive DL SpectrumChannel observer recording NPDCCH/NPDSCH air slots and optional
+     * one-shot SendBroadcastBeacon() triggers on RAR or Msg4 NPDCCH transmission.
+     */
+    struct DlPairAirObserver
+    {
+        std::vector<DlDciAirBurst> bursts;    ///< Chronological transmitted DL bursts
+        NbIotEnbPhy* beaconTarget{nullptr};   ///< Non-owning eNB PHY pointer for one-shot trigger
+        bool triggerOnFirstRarNpdcch{false};  ///< Trigger SendBroadcastBeacon() on first RAR DCI
+        bool triggerOnFirstMsg4Npdcch{false}; ///< Trigger SendBroadcastBeacon() on first Msg4 DCI
+        bool rarBeaconTriggered{false};       ///< True after RAR broadcast trigger fired
+        bool msg4BeaconTriggered{false};      ///< True after Msg4 broadcast trigger fired
+
+        /**
+         * @brief Record a transmitted DL burst from SpectrumChannel TxSigParams trace.
+         *
+         * @param params Transmitted spectrum signal parameters.
+         */
+        void OnTx(Ptr<SpectrumSignalParameters> params)
+        {
+            auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+            if (!nb)
+            {
+                return;
+            }
+            const Time now = Simulator::Now();
+            bursts.push_back({now,
+                              now + nb->duration,
+                              nb->duration,
+                              nb->cellId,
+                              nb->rnti,
+                              nb->channelType,
+                              nb->dci,
+                              nb->sib31.valid});
+
+            if (beaconTarget && nb->channelType == NbIotChannelType::NPDCCH)
+            {
+                if (triggerOnFirstRarNpdcch && !rarBeaconTriggered && nb->dci.isRar)
+                {
+                    rarBeaconTriggered = true;
+                    Simulator::Schedule(MicroSeconds(1),
+                                        &NbIotEnbPhy::SendBroadcastBeacon,
+                                        Ptr<NbIotEnbPhy>(beaconTarget));
+                }
+                if (triggerOnFirstMsg4Npdcch && !msg4BeaconTriggered && nb->dci.isMsg4)
+                {
+                    msg4BeaconTriggered = true;
+                    Simulator::Schedule(MicroSeconds(1),
+                                        &NbIotEnbPhy::SendBroadcastBeacon,
+                                        Ptr<NbIotEnbPhy>(beaconTarget));
+                }
+            }
+        }
+
+        /**
+         * @brief Count pairwise temporal overlaps among DL bursts emitted by cellId.
+         *
+         * @param cellId Serving cell ID to inspect.
+         * @return Number of overlapping burst pairs from cellId.
+         */
+        uint32_t CountSameCellOverlaps(uint16_t cellId) const
+        {
+            std::vector<DlDciAirBurst> cellBursts;
+            for (const auto& b : bursts)
+            {
+                if (b.cellId == cellId)
+                {
+                    cellBursts.push_back(b);
+                }
+            }
+            std::sort(cellBursts.begin(),
+                      cellBursts.end(),
+                      [](const DlDciAirBurst& a, const DlDciAirBurst& b) {
+                          if (a.txStart != b.txStart)
+                          {
+                              return a.txStart < b.txStart;
+                          }
+                          return a.txEnd < b.txEnd;
+                      });
+
+            uint32_t overlaps = 0;
+            for (size_t i = 1; i < cellBursts.size(); ++i)
+            {
+                if (cellBursts[i].txStart < cellBursts[i - 1].txEnd)
+                {
+                    overlaps++;
+                }
+            }
+            return overlaps;
+        }
+    };
+
+    /**
+     * @brief Passive observer counting reassembled UL SDUs delivered by NbIotEnbMac.
+     */
+    struct UlSduRxCounter
+    {
+        uint32_t rxPackets{0}; ///< Reassembled UL SDU count
+        uint32_t rxBytes{0};   ///< Cumulative reassembled UL SDU bytes
+
+        /**
+         * @brief Record a reassembled UL SDU delivered by NbIotEnbMac.
+         *
+         * @param imsi Source UE IMSI.
+         * @param rnti Source UE C-RNTI.
+         * @param pkt Reassembled UL SDU packet.
+         */
+        void OnUlSdu(uint64_t /* imsi */, uint16_t /* rnti */, Ptr<Packet> pkt)
+        {
+            if (!pkt)
+            {
+                return;
+            }
+            rxPackets++;
+            rxBytes += pkt->GetSize();
+        }
+    };
+
+    /**
+     * @brief Find the first NPDCCH + paired NPDSCH burst sequence matching the requested identity.
+     *
+     * @param bursts Chronological transmitted DL bursts.
+     * @param minTime Minimum txStart timestamp to search from.
+     * @param rnti Target RNTI (0 for Paging DCI_N2; ignored when ignoreRnti is true).
+     * @param ignoreRnti True to match any RNTI.
+     * @param wantFormat Expected DCI format (DCI_N1 or DCI_N2).
+     * @param wantRar Expected isRar flag.
+     * @param wantMsg4 Expected isMsg4 flag.
+     * @param outPdcch Output matched NPDCCH burst.
+     * @param outPdsch Output matched NPDSCH burst.
+     * @return True if both NPDCCH and paired NPDSCH were found.
+     */
+    static bool FindFirstDlPair(const std::vector<DlDciAirBurst>& bursts,
+                                Time minTime,
+                                uint16_t rnti,
+                                bool ignoreRnti,
+                                NbIotDciFormat wantFormat,
+                                bool wantRar,
+                                bool wantMsg4,
+                                DlDciAirBurst& outPdcch,
+                                DlDciAirBurst& outPdsch)
+    {
+        for (size_t i = 0; i < bursts.size(); ++i)
+        {
+            const auto& c = bursts[i];
+            if (c.txStart < minTime || c.channelType != NbIotChannelType::NPDCCH)
+            {
+                continue;
+            }
+            if (c.dci.format != wantFormat || c.dci.isRar != wantRar || c.dci.isMsg4 != wantMsg4)
+            {
+                continue;
+            }
+            if (!ignoreRnti && c.rnti != rnti)
+            {
+                continue;
+            }
+            outPdcch = c;
+            for (size_t j = i + 1; j < bursts.size(); ++j)
+            {
+                const auto& d = bursts[j];
+                if (d.channelType != NbIotChannelType::NPDSCH || d.sib31Valid)
+                {
+                    continue;
+                }
+                if (d.cellId != c.cellId || d.rnti != c.rnti || d.dci.format != c.dci.format ||
+                    d.dci.isRar != c.dci.isRar || d.dci.isMsg4 != c.dci.isMsg4)
+                {
+                    continue;
+                }
+                if (c.dci.format == NbIotDciFormat::DCI_N1 && !c.dci.isRar && !c.dci.isMsg4)
+                {
+                    if (d.dci.harqProcessId != c.dci.harqProcessId || d.dci.ndi != c.dci.ndi)
+                    {
+                        continue;
+                    }
+                }
+                if (c.dci.isRar && d.dci.preambleId != c.dci.preambleId)
+                {
+                    continue;
+                }
+                outPdsch = d;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * @brief Count broadcast NPBCH and SIB31-NB NPDSCH bursts starting at or after minTime.
+     *
+     * @param bursts Chronological transmitted DL bursts.
+     * @param minTime Minimum txStart timestamp.
+     * @param outNpbchCount Output count of NPBCH bursts.
+     * @param outSib31Count Output count of SIB31-NB NPDSCH bursts.
+     */
+    static void CountBroadcastsSince(const std::vector<DlDciAirBurst>& bursts,
+                                     Time minTime,
+                                     uint32_t& outNpbchCount,
+                                     uint32_t& outSib31Count)
+    {
+        outNpbchCount = 0;
+        outSib31Count = 0;
+        for (const auto& b : bursts)
+        {
+            if (b.txStart < minTime)
+            {
+                continue;
+            }
+            if (b.channelType == NbIotChannelType::NPBCH)
+            {
+                outNpbchCount++;
+            }
+            else if (b.channelType == NbIotChannelType::NPDSCH && b.sib31Valid)
+            {
+                outSib31Count++;
+            }
+        }
+    }
+
+    /**
+     * @brief Run a single-UE Transparent NTN receding-pass DL-SCH data test where periodic
+     * SendBroadcastBeacon()/SendSib31() fires between ReserveDlSlot (t0) and SendNpdsch (t2).
+     *
+     * @param orbitType NTN orbit class (LEO or MEO).
+     * @param altitudeKm Satellite circular orbit altitude in km.
+     * @param argOfLatDeg Initial satellite argument of latitude in degrees (receding from GW).
+     * @param ueLatDeg UE geographic latitude in degrees.
+     * @param ueLonDeg UE geographic longitude in degrees.
+     * @param ceLevel Forced UE coverage enhancement level (CE0 or CE2).
+     * @param harqFeedbackDisabled Rel-17 harq-FeedbackDisabled flag.
+     * @param ulTriggerTime Time to enqueue initial UL SDU to connect UE.
+     * @param ulTriggerBytes Initial UL SDU payload size in bytes.
+     * @param dlEnqueueTime Time to enqueue DL SDU so periodic beacon fires in (t0, t2).
+     * @param dlPayloadBytes DL SDU payload size in bytes.
+     * @param stopTime Simulation stop timestamp.
+     * @param seedBase Base RNG stream seed.
+     * @param label Human-readable scenario label for assertion messages.
+     */
+    void RunRecedingDlDataScenario(NbIotNtnOrbitType orbitType,
+                                   double altitudeKm,
+                                   double argOfLatDeg,
+                                   double ueLatDeg,
+                                   double ueLonDeg,
+                                   NbIotCoverageLevel ceLevel,
+                                   bool harqFeedbackDisabled,
+                                   Time ulTriggerTime,
+                                   uint32_t ulTriggerBytes,
+                                   Time dlEnqueueTime,
+                                   uint32_t dlPayloadBytes,
+                                   Time stopTime,
+                                   int64_t seedBase,
+                                   const std::string& label)
+    {
+        DlPairAirObserver airObs;
+        PhyRxTraceObserver ueRxObs;
+        DlSduRxObserver dlSduObs;
+        UlSduRxCounter ulSduObs;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double ulLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto satNode = CreateObject<Node>();
+        auto gwNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto satMob =
+            NbIotHelper::InstallLeoSatelliteMobility(satNode, altitudeKm, 53.0, 0.0, argOfLatDeg);
+        auto gwMob = NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+        auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, ueLatDeg, ueLonDeg, 0.0);
+
+        auto ntnModel = CreateObject<NbIotNtnModel>();
+        ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+        ntnModel->SetOrbitType(orbitType);
+        ntnModel->SetSatelliteMobility(satMob);
+        ntnModel->SetGatewayMobility(gwMob);
+        ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+        ntnModel->SetMinElevationDeg(10.0);
+        ntnModel->SetGnssPreCompensationEnabled(true);
+        ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+        ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+        ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+        ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+        ntnModel->AssignStreams(seedBase);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlLossDb);
+        ulLoss->SetDefaultLoss(ulLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(MilliSeconds(640)));
+        enbPhy->SetAttribute("Sib31Repetitions", UintegerValue(2));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(gwMob);
+        enbPhy->SetNtnModel(ntnModel);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(seedBase + 1);
+
+        const auto ceConfigs = NbIotSpec::GetDefaultNtnCeConfigs(orbitType);
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ceConfigs);
+        enbMac->SetNumHarqProcesses(2);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetHarqFeedbackDisabled(harqFeedbackDisabled);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+        enbMac->SetPhy(enbPhy);
+        enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxCounter::OnUlSdu, &ulSduObs));
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetNtnModel(ntnModel);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(seedBase + 2);
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetCeConfigs(ceConfigs);
+        ueMac->SetForcedCeLevel(ceLevel);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(seedBase + 3);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::OnDlSdu, &dlSduObs));
+
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(ntnModel);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+        cleanup.Track(satMob);
+        cleanup.Track(gwMob);
+        cleanup.Track(ueMob);
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&DlPairAirObserver::OnTx, &airObs));
+        uePhy->TraceConnectWithoutContext("RxTrace",
+                                          MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        const Time feederStart = ntnModel->ComputeFeederOneWayDelay();
+        Time feederAtDlEnqueue = Seconds(0);
+        Time feederAfterDl = Seconds(0);
+        uint32_t ueDecodedNpdschBeforeDl = 0;
+
+        Simulator::Schedule(ulTriggerTime,
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(ulTriggerBytes));
+        Simulator::Schedule(dlEnqueueTime, [&]() {
+            feederAtDlEnqueue = ntnModel->ComputeFeederOneWayDelay();
+            const uint16_t rntiNow = ueMac->GetRnti();
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (rec.rnti == rntiNow && rec.channelType == NbIotChannelType::NPDSCH &&
+                    rec.success)
+                {
+                    ueDecodedNpdschBeforeDl++;
+                }
+            }
+            enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(dlPayloadBytes));
+        });
+        Simulator::Schedule(dlEnqueueTime + MilliSeconds(25),
+                            [&]() { feederAfterDl = ntnModel->ComputeFeederOneWayDelay(); });
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+
+        const uint16_t ueRnti = ueMac->GetRnti();
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_GT(feederAfterDl,
+                              feederAtDlEnqueue,
+                              label << ": receding pass must have strictly increasing feeder "
+                                       "delay across the DL scheduling window");
+        NS_TEST_ASSERT_MSG_GT(feederAtDlEnqueue,
+                              feederStart,
+                              label << ": satellite must be receding from gateway");
+        if (orbitType == NbIotNtnOrbitType::MEO)
+        {
+            NS_TEST_ASSERT_MSG_GT(feederStart,
+                                  MilliSeconds(25),
+                                  label << ": MEO feeder one-way delay must exceed 25 ms");
+        }
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(),
+                              true,
+                              label << ": UE must connect before DL SDU test window");
+        NS_TEST_ASSERT_MSG_EQ(ulSduObs.rxPackets,
+                              1u,
+                              label << ": initial UL SDU must deliver before DL test window");
+
+        NS_TEST_EXPECT_MSG_EQ(airObs.CountSameCellOverlaps(1),
+                              0u,
+                              label << ": serving cell DL bursts must have zero temporal overlap");
+
+        uint32_t npbchInWindow = 0;
+        uint32_t sib31InWindow = 0;
+        CountBroadcastsSince(airObs.bursts, dlEnqueueTime, npbchInWindow, sib31InWindow);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchInWindow,
+                                    1u,
+                                    label << ": periodic NPBCH must still transmit on air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(sib31InWindow,
+                                    1u,
+                                    label << ": periodic SIB31-NB must still transmit on air");
+
+        DlDciAirBurst dlPdcch;
+        DlDciAirBurst dlPdsch;
+        const bool foundPair = FindFirstDlPair(airObs.bursts,
+                                               dlEnqueueTime,
+                                               ueRnti,
+                                               false,
+                                               NbIotDciFormat::DCI_N1,
+                                               false,
+                                               false,
+                                               dlPdcch,
+                                               dlPdsch);
+        NS_TEST_ASSERT_MSG_EQ(foundPair,
+                              true,
+                              label << ": unicast DL NPDCCH and NPDSCH pair must transmit on air");
+        if (foundPair)
+        {
+            const uint32_t k0Ms = std::max<uint32_t>(4u, dlPdcch.dci.schedulingDelayMs);
+            const Time airGap = dlPdsch.txStart - dlPdcch.txEnd;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                airGap,
+                MilliSeconds(k0Ms) - MicroSeconds(500),
+                label << ": NPDSCH must not start earlier than k0 lower bound");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                airGap,
+                MilliSeconds(k0Ms) + MilliSeconds(2),
+                label << ": feeder-delay drift must not shove NPDSCH past deferred "
+                         "NPBCH+SIB31-NB outside the k0 contract");
+        }
+
+        uint32_t ueDecodedNpdschTotal = 0;
+        for (const auto& rec : ueRxObs.records)
+        {
+            if (rec.rnti == ueRnti && rec.channelType == NbIotChannelType::NPDSCH && rec.success)
+            {
+                ueDecodedNpdschTotal++;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(ueDecodedNpdschTotal - ueDecodedNpdschBeforeDl,
+                              1u,
+                              label << ": UE PHY must authorize and decode the DL-SCH data NPDSCH "
+                                       "without silent DTX drop");
+        NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxPackets,
+                              1u,
+                              label << ": high-SNR DL SDU must not suffer silent DTX drop");
+        NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxBytes,
+                              dlPayloadBytes,
+                              label << ": delivered DL SDU byte count must match");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount,
+                              1u,
+                              label << ": exactly one DL TB new-TX must occur");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount,
+                              0u,
+                              label << ": zero DL HARQ timeouts/NACKs may occur on 0% BLER link");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount,
+                              0u,
+                              label << ": zero spurious DL HARQ retransmissions may occur");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount,
+                              0u,
+                              label << ": zero DL TBs may be dropped");
+        if (!harqFeedbackDisabled)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount,
+                                  1u,
+                                  label << ": feedback-enabled DL TB must be ACKed cleanly");
+        }
+    }
+
+    /**
+     * @brief Verify LEO 600 km Transparent receding-pass DL-SCH data bursts survive periodic
+     * broadcasts without feeder-delay drift DTX drops in both CE0 (HARQ-enabled) and CE2
+     * (feedback-disabled, >140 ms buggy shift).
+     */
+    void VerifyLeoRecedingDlDataCe0AndCe2NoFeederDriftDrop()
+    {
+        // Part A: Default LEO CE0 (pdcch=2 ms, k0=4 ms, pdsch=10 ms), periodic beacon at 641 ms
+        // fires strictly inside [t0=638 ms, t2=644 ms).
+        RunRecedingDlDataScenario(NbIotNtnOrbitType::LEO,
+                                  600.0,
+                                  3.0,
+                                  2.0,
+                                  2.0,
+                                  NbIotCoverageLevel::CE0,
+                                  false,
+                                  MilliSeconds(100),
+                                  16u,
+                                  MilliSeconds(637),
+                                  32u,
+                                  Seconds(1.2),
+                                  9100,
+                                  "LEO-CE0-DL-Data");
+
+        // Part B: Default LEO CE2 (pdcch=16 ms, k0=4 ms, pdsch=128 ms), periodic beacon at
+        // 3841 ms fires strictly inside [t0=3838 ms, t2=3858 ms) after initial CE2 UL grants drain.
+        RunRecedingDlDataScenario(NbIotNtnOrbitType::LEO,
+                                  600.0,
+                                  3.0,
+                                  2.0,
+                                  2.0,
+                                  NbIotCoverageLevel::CE2,
+                                  true,
+                                  MilliSeconds(100),
+                                  2u,
+                                  MilliSeconds(3837),
+                                  8u,
+                                  Seconds(4.5),
+                                  9120,
+                                  "LEO-CE2-DL-Data");
+    }
+
+    /**
+     * @brief Verify MEO 8000 km Transparent receding-pass DL-SCH data burst survives periodic
+     * broadcast without feeder-delay drift detaching NPDSCH from NPDCCH.
+     */
+    void VerifyMeoRecedingDlDataNoFeederDriftDrop()
+    {
+        // MEO 8000 km at argOfLat=15 deg (sub-satellite ~11.9 N, 9.2 E, receding from GW at 0,0).
+        // Periodic beacon at 1281 ms fires strictly inside [t0=1278 ms, t2=1284 ms).
+        RunRecedingDlDataScenario(NbIotNtnOrbitType::MEO,
+                                  8000.0,
+                                  15.0,
+                                  12.0,
+                                  9.0,
+                                  NbIotCoverageLevel::CE0,
+                                  false,
+                                  MilliSeconds(120),
+                                  16u,
+                                  MilliSeconds(1277),
+                                  32u,
+                                  Seconds(2.0),
+                                  9140,
+                                  "MEO-CE0-DL-Data");
+    }
+
+    /**
+     * @brief Verify LEO 600 km Transparent receding-pass Paging (DCI_N2), Msg2 RAR, and Msg4
+     * Contention Resolution bursts stay paired within k0 when SendBroadcastBeacon()/SendSib31()
+     * fires before SendNpdsch.
+     */
+    void VerifyLeoRecedingControlChannelsRarMsg4AndPagingNoDrop()
+    {
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double ulLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        // Part A: Paging (DCI_N2, CE1 pdcch=4 ms, k0=4 ms, pdsch=16 ms) with retries disabled
+        // and real periodic 640 ms beacon firing at t=641 ms inside [t0=639 ms, t2=647 ms).
+        {
+            DlPairAirObserver airObs;
+            PhyRxTraceObserver ueRxObs;
+            DlSduRxObserver dlSduObs;
+            NtnTestCleanupGuard cleanup;
+
+            auto satNode = CreateObject<Node>();
+            auto gwNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 3.0);
+            auto gwMob = NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 2.0, 2.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetGatewayMobility(gwMob);
+            ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetGnssPreCompensationEnabled(true);
+            ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+            ntnModel->AssignStreams(9200);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(dlLossDb);
+            ulLoss->SetDefaultLoss(ulLossDb);
+            dlChannel->SetPropagationDelayModel(delayModel);
+            dlChannel->AddPropagationLossModel(dlLoss);
+            ulChannel->SetPropagationDelayModel(delayModel);
+            ulChannel->AddPropagationLossModel(ulLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(MilliSeconds(640)));
+            enbPhy->SetAttribute("Sib31Repetitions", UintegerValue(2));
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxDbm);
+            enbPhy->SetNoiseFigureDb(enbNfDb);
+            enbPhy->SetMobility(gwMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+            enbPhy->SetChannel(ulChannel);
+            enbPhy->GetErrorModel()->AssignStreams(9201);
+
+            const auto ceConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::LEO);
+            auto enbMac = CreateObject<NbIotEnbMac>();
+            enbMac->SetCeConfigs(ceConfigs);
+            enbMac->SetAttribute("PagingRetryInterval", TimeValue(Seconds(0)));
+            enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+            enbMac->SetPhy(enbPhy);
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(ueImsi);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+            uePhy->SetTxPowerDbm(ueTxDbm);
+            uePhy->SetNoiseFigureDb(ueNfDb);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->SetTxChannel(ulChannel);
+            uePhy->GetErrorModel()->AssignStreams(9202);
+
+            auto ueRrc = CreateObject<NbIotUeRrc>();
+            ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+            ueRrc->SetPhy(uePhy);
+
+            auto ueMac = CreateObject<NbIotUeMac>();
+            ueMac->SetImsi(ueImsi);
+            ueMac->SetCeConfigs(ceConfigs);
+            ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+            ueMac->SetPhy(uePhy);
+            ueMac->SetRrc(ueRrc);
+            ueMac->AssignStreams(9203);
+            ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::OnDlSdu, &dlSduObs));
+
+            cleanup.Track(enbMac);
+            cleanup.Track(enbPhy);
+            cleanup.Track(ueMac);
+            cleanup.Track(ueRrc);
+            cleanup.Track(uePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+            cleanup.Track(ulChannel);
+            cleanup.Track(satMob);
+            cleanup.Track(gwMob);
+            cleanup.Track(ueMob);
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlPairAirObserver::OnTx, &airObs));
+            uePhy->TraceConnectWithoutContext("RxTrace",
+                                              MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+            uePhy->StartOperation();
+            enbPhy->StartOperation();
+
+            // Enqueue DL SDU for idle UE at t=639 ms -> SendPaging() immediately reserves
+            // [639, 663) ms while periodic OnBeaconTimer fires at t=641 ms inside [639, 647).
+            Simulator::Schedule(MilliSeconds(639),
+                                &NbIotEnbMac::EnqueueDlSdu,
+                                enbMac,
+                                ueImsi,
+                                Create<Packet>(32));
+
+            Simulator::Stop(Seconds(1.5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(airObs.CountSameCellOverlaps(1),
+                                  0u,
+                                  "LEO-Paging: serving cell DL bursts must have zero overlap");
+
+            DlDciAirBurst pagePdcch;
+            DlDciAirBurst pagePdsch;
+            const bool foundPaging = FindFirstDlPair(airObs.bursts,
+                                                     MilliSeconds(635),
+                                                     0u,
+                                                     false,
+                                                     NbIotDciFormat::DCI_N2,
+                                                     false,
+                                                     false,
+                                                     pagePdcch,
+                                                     pagePdsch);
+            NS_TEST_ASSERT_MSG_EQ(foundPaging,
+                                  true,
+                                  "LEO-Paging: Paging NPDCCH and NPDSCH must transmit on air");
+            if (foundPaging)
+            {
+                const Time pageGap = pagePdsch.txStart - pagePdcch.txEnd;
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(pageGap,
+                                            MilliSeconds(4) - MicroSeconds(500),
+                                            "LEO-Paging: Paging NPDSCH must respect k0 lower "
+                                            "bound");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    pageGap,
+                    MilliSeconds(4) + MilliSeconds(2),
+                    "LEO-Paging: feeder-delay drift must not shove Paging NPDSCH past deferred "
+                    "NPBCH+SIB31-NB");
+            }
+
+            uint32_t pagingNpdschDecoded = 0;
+            for (const auto& rec : ueRxObs.records)
+            {
+                if (rec.rnti == 0 && rec.channelType == NbIotChannelType::NPDSCH && rec.success)
+                {
+                    pagingNpdschDecoded++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(pagingNpdschDecoded,
+                                        1u,
+                                        "LEO-Paging: UE must decode Paging NPDSCH without DTX "
+                                        "drop");
+            NS_TEST_EXPECT_MSG_EQ(ueMac->IsConnected(),
+                                  true,
+                                  "LEO-Paging: UE must wake on first Paging burst and complete RA");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxPackets,
+                                  1u,
+                                  "LEO-Paging: buffered DL SDU must deliver after single Paging");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxBytes, 32u, "LEO-Paging: DL SDU bytes must match");
+        }
+
+        // Part B (CE0 RAR + Msg4) and Part C (CE1 RAR): verify 4-step RA completes on attempt 1
+        // when SendBroadcastBeacon() fires between ReserveDlSlot and SendNpdsch for RAR / Msg4.
+        auto runRaControlCase = [&](NbIotCoverageLevel ceLevel,
+                                    bool triggerOnRar,
+                                    bool triggerOnMsg4,
+                                    uint32_t ulBytes,
+                                    Time stopTime,
+                                    int64_t seedBase,
+                                    const std::string& label) {
+            DlPairAirObserver airObs;
+            PhyRxTraceObserver ueRxObs;
+            UlSduRxCounter ulSduObs;
+            NtnTestCleanupGuard cleanup;
+
+            auto satNode = CreateObject<Node>();
+            auto gwNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 3.0);
+            auto gwMob = NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(ueNode, 2.0, 2.0, 0.0);
+
+            auto ntnModel = CreateObject<NbIotNtnModel>();
+            ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+            ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+            ntnModel->SetSatelliteMobility(satMob);
+            ntnModel->SetGatewayMobility(gwMob);
+            ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+            ntnModel->SetMinElevationDeg(10.0);
+            ntnModel->SetGnssPreCompensationEnabled(true);
+            ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+            ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+            ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+            ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+            ntnModel->AssignStreams(seedBase);
+
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(dlLossDb);
+            ulLoss->SetDefaultLoss(ulLossDb);
+            dlChannel->SetPropagationDelayModel(delayModel);
+            dlChannel->AddPropagationLossModel(dlLoss);
+            ulChannel->SetPropagationDelayModel(delayModel);
+            ulChannel->AddPropagationLossModel(ulLoss);
+
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enbPhy->SetAttribute("Sib31Repetitions", UintegerValue(2));
+            enbPhy->SetCellId(1);
+            enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+            enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+            enbPhy->SetTxPowerDbm(enbTxDbm);
+            enbPhy->SetNoiseFigureDb(enbNfDb);
+            enbPhy->SetMobility(gwMob);
+            enbPhy->SetNtnModel(ntnModel);
+            enbPhy->SetTxChannel(dlChannel);
+            enbPhy->SetChannel(ulChannel);
+            enbPhy->GetErrorModel()->AssignStreams(seedBase + 1);
+
+            const auto ceConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::LEO);
+            auto enbMac = CreateObject<NbIotEnbMac>();
+            enbMac->SetCeConfigs(ceConfigs);
+            enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+            enbMac->SetPhy(enbPhy);
+            enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxCounter::OnUlSdu, &ulSduObs));
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(ueImsi);
+            uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+            uePhy->SetTxPowerDbm(ueTxDbm);
+            uePhy->SetNoiseFigureDb(ueNfDb);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetNtnModel(ntnModel);
+            uePhy->SetChannel(dlChannel);
+            uePhy->SetTxChannel(ulChannel);
+            uePhy->GetErrorModel()->AssignStreams(seedBase + 2);
+
+            auto ueRrc = CreateObject<NbIotUeRrc>();
+            ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+            ueRrc->SetPhy(uePhy);
+
+            auto ueMac = CreateObject<NbIotUeMac>();
+            ueMac->SetImsi(ueImsi);
+            ueMac->SetCeConfigs(ceConfigs);
+            ueMac->SetForcedCeLevel(ceLevel);
+            ueMac->SetPhy(uePhy);
+            ueMac->SetRrc(ueRrc);
+            ueMac->AssignStreams(seedBase + 3);
+
+            cleanup.Track(enbMac);
+            cleanup.Track(enbPhy);
+            cleanup.Track(ueMac);
+            cleanup.Track(ueRrc);
+            cleanup.Track(uePhy);
+            cleanup.Track(ntnModel);
+            cleanup.Track(dlChannel);
+            cleanup.Track(ulChannel);
+            cleanup.Track(satMob);
+            cleanup.Track(gwMob);
+            cleanup.Track(ueMob);
+
+            airObs.beaconTarget = PeekPointer(enbPhy);
+            airObs.triggerOnFirstRarNpdcch = triggerOnRar;
+            airObs.triggerOnFirstMsg4Npdcch = triggerOnMsg4;
+
+            dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                                  MakeCallback(&DlPairAirObserver::OnTx, &airObs));
+            uePhy->TraceConnectWithoutContext("RxTrace",
+                                              MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs));
+
+            uePhy->StartOperation();
+            enbPhy->StartOperation();
+
+            Simulator::Schedule(MilliSeconds(100),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueMac,
+                                Create<Packet>(ulBytes));
+
+            Simulator::Stop(stopTime);
+            Simulator::Run();
+            airObs.beaconTarget = nullptr;
+
+            NS_TEST_EXPECT_MSG_EQ(airObs.CountSameCellOverlaps(1),
+                                  0u,
+                                  label << ": serving cell DL bursts must have zero overlap");
+
+            if (triggerOnRar)
+            {
+                NS_TEST_ASSERT_MSG_EQ(airObs.rarBeaconTriggered,
+                                      true,
+                                      label << ": broadcast must trigger during RAR [t0, t2)");
+                DlDciAirBurst rarPdcch;
+                DlDciAirBurst rarPdsch;
+                const bool foundRar = FindFirstDlPair(airObs.bursts,
+                                                      MilliSeconds(100),
+                                                      0u,
+                                                      true,
+                                                      NbIotDciFormat::DCI_N1,
+                                                      true,
+                                                      false,
+                                                      rarPdcch,
+                                                      rarPdsch);
+                NS_TEST_ASSERT_MSG_EQ(foundRar,
+                                      true,
+                                      label << ": RAR NPDCCH and NPDSCH pair must transmit on air");
+                if (foundRar)
+                {
+                    const Time rarGap = rarPdsch.txStart - rarPdcch.txEnd;
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        rarGap,
+                        MilliSeconds(4) - MicroSeconds(500),
+                        label << ": RAR NPDSCH must respect k0 lower bound");
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        rarGap,
+                        MilliSeconds(4) + MilliSeconds(2),
+                        label << ": feeder-delay drift must not split RAR NPDSCH past deferred "
+                                 "NPBCH+SIB31-NB");
+                }
+            }
+
+            if (triggerOnMsg4)
+            {
+                NS_TEST_ASSERT_MSG_EQ(airObs.msg4BeaconTriggered,
+                                      true,
+                                      label << ": broadcast must trigger during Msg4 [t0, t2)");
+                DlDciAirBurst msg4Pdcch;
+                DlDciAirBurst msg4Pdsch;
+                const bool foundMsg4 = FindFirstDlPair(airObs.bursts,
+                                                       MilliSeconds(100),
+                                                       0u,
+                                                       true,
+                                                       NbIotDciFormat::DCI_N1,
+                                                       false,
+                                                       true,
+                                                       msg4Pdcch,
+                                                       msg4Pdsch);
+                NS_TEST_ASSERT_MSG_EQ(foundMsg4,
+                                      true,
+                                      label << ": Msg4 NPDCCH and NPDSCH pair must transmit");
+                if (foundMsg4)
+                {
+                    const Time msg4Gap = msg4Pdsch.txStart - msg4Pdcch.txEnd;
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        msg4Gap,
+                        MilliSeconds(4) - MicroSeconds(500),
+                        label << ": Msg4 NPDSCH must respect k0 lower bound");
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        msg4Gap,
+                        MilliSeconds(4) + MilliSeconds(2),
+                        label << ": feeder-delay drift must not shove Msg4 NPDSCH past deferred "
+                                 "NPBCH+SIB31-NB");
+                }
+            }
+
+            uint32_t npbchAfterRaStart = 0;
+            uint32_t sib31AfterRaStart = 0;
+            CountBroadcastsSince(airObs.bursts,
+                                 MilliSeconds(100),
+                                 npbchAfterRaStart,
+                                 sib31AfterRaStart);
+            const uint32_t expectedTriggered =
+                (triggerOnRar ? 1u : 0u) + (triggerOnMsg4 ? 1u : 0u);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                npbchAfterRaStart,
+                expectedTriggered,
+                label << ": triggered NPBCH broadcasts must still transmit");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                sib31AfterRaStart,
+                expectedTriggered,
+                label << ": triggered SIB31-NB broadcasts must still transmit");
+
+            NS_TEST_EXPECT_MSG_EQ(ueMac->IsConnected(),
+                                  true,
+                                  label << ": UE must complete 4-step RA without RAR/Msg4 DTX");
+            NS_TEST_EXPECT_MSG_EQ(ueMac->GetTotalRaAttempts(),
+                                  1u,
+                                  label << ": RA must succeed on attempt 1 with zero RAR/Msg4 "
+                                           "timeout retries");
+            NS_TEST_EXPECT_MSG_EQ(enbMac->GetCompletedRaCount(),
+                                  1u,
+                                  label << ": eNB must record exactly 1 completed RA");
+            NS_TEST_EXPECT_MSG_EQ(ulSduObs.rxPackets,
+                                  1u,
+                                  label << ": initial UL SDU must deliver after clean RA");
+        };
+
+        // Part B: CE0 RAR + Msg4 (default Sib31Repetitions=2; Msg4 drops past expiresAt and RAR
+        // splits by +19 ms under the bug).
+        runRaControlCase(NbIotCoverageLevel::CE0,
+                         true,
+                         true,
+                         16u,
+                         Seconds(1.2),
+                         9220,
+                         "LEO-CE0-RAR-Msg4");
+
+        // Part C: CE1 RAR (default Sib31Repetitions=2; CE1 RAR pdsch=16 ms -> +33 ms shift > 20 ms
+        // drops RAR as silent DTX under the bug).
+        runRaControlCase(NbIotCoverageLevel::CE1,
+                         true,
+                         false,
+                         8u,
+                         Seconds(1.5),
+                         9240,
+                         "LEO-CE1-RAR");
+    }
+
+    /**
+     * @brief Verify cascading back-to-back MAC DL bursts queued 1 ms apart in LEO Transparent
+     * receding pass do not allow a deferred 1 ms NPBCH to squeeze into the 1 ms inter-burst gap,
+     * shove TB #1's NPDSCH onto TB #2's reserved NPDCCH slot, push TB #2's NPDCCH and NPDSCH
+     * back-to-back (0 ms < k0 = 4 ms), and cascade into dropping multiple bursts.
+     */
+    void VerifyLeoRecedingBackToBackDlCascadeNoZeroGapCollapse()
+    {
+        constexpr size_t numUes = 3;
+        DlPairAirObserver airObs;
+        std::array<PhyRxTraceObserver, numUes> ueRxObs;
+        std::array<DlSduRxObserver, numUes> dlSduObs;
+        UlSduRxCounter ulSduObs;
+        NtnTestCleanupGuard cleanup;
+
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double ulLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto satNode = CreateObject<Node>();
+        auto gwNode = CreateObject<Node>();
+        auto satMob = NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 3.0);
+        auto gwMob = NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+
+        auto ntnModel = CreateObject<NbIotNtnModel>();
+        ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+        ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+        ntnModel->SetSatelliteMobility(satMob);
+        ntnModel->SetGatewayMobility(gwMob);
+        ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+        ntnModel->SetMinElevationDeg(10.0);
+        ntnModel->SetGnssPreCompensationEnabled(true);
+        ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+        ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+        ntnModel->SetAttribute("DlAfcTrackingPeriod", TimeValue(Seconds(0)));
+        ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+        ntnModel->AssignStreams(9300);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlLossDb);
+        ulLoss->SetDefaultLoss(ulLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(MilliSeconds(640)));
+        enbPhy->SetAttribute("Sib31Repetitions", UintegerValue(2));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(gwMob);
+        enbPhy->SetNtnModel(ntnModel);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(9301);
+
+        const auto ceConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::LEO);
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ceConfigs);
+        enbMac->SetNumHarqProcesses(2);
+        enbMac->SetHarqFeedbackDisabled(true);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+        enbMac->SetPhy(enbPhy);
+        enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxCounter::OnUlSdu, &ulSduObs));
+
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ntnModel);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+        cleanup.Track(satMob);
+        cleanup.Track(gwMob);
+
+        std::array<Ptr<NbIotUePhy>, numUes> uePhys;
+        std::array<Ptr<NbIotUeRrc>, numUes> ueRrcs;
+        std::array<Ptr<NbIotUeMac>, numUes> ueMacs;
+        const std::array<uint64_t, numUes> ulStartMs = {50u, 670u, 1310u};
+
+        for (size_t i = 0; i < numUes; ++i)
+        {
+            auto ueNode = CreateObject<Node>();
+            auto ueMob = NbIotHelper::InstallGroundGeocentricMobility(
+                ueNode,
+                2.0 + 0.05 * static_cast<double>(i),
+                2.0,
+                0.0);
+
+            uePhys[i] = CreateObject<NbIotUePhy>();
+            uePhys[i]->SetCellId(1);
+            uePhys[i]->SetImsi(static_cast<uint64_t>(i + 1));
+            uePhys[i]->SetDlCenterFrequencyHz(dlFreqHz);
+            uePhys[i]->SetUlCenterFrequencyHz(ulFreqHz);
+            uePhys[i]->SetTxPowerDbm(ueTxDbm);
+            uePhys[i]->SetNoiseFigureDb(ueNfDb);
+            uePhys[i]->SetMobility(ueMob);
+            uePhys[i]->SetNtnModel(ntnModel);
+            uePhys[i]->SetChannel(dlChannel);
+            uePhys[i]->SetTxChannel(ulChannel);
+            uePhys[i]->GetErrorModel()->AssignStreams(9310 + static_cast<int64_t>(i) * 4);
+
+            ueRrcs[i] = CreateObject<NbIotUeRrc>();
+            ueRrcs[i]->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+            ueRrcs[i]->SetPhy(uePhys[i]);
+
+            ueMacs[i] = CreateObject<NbIotUeMac>();
+            ueMacs[i]->SetImsi(static_cast<uint64_t>(i + 1));
+            ueMacs[i]->SetCeConfigs(ceConfigs);
+            ueMacs[i]->SetForcedCeLevel(NbIotCoverageLevel::CE1);
+            ueMacs[i]->SetFixedPreambleId(static_cast<int32_t>(16 + i));
+            ueMacs[i]->SetPhy(uePhys[i]);
+            ueMacs[i]->SetRrc(ueRrcs[i]);
+            ueMacs[i]->AssignStreams(9311 + static_cast<int64_t>(i) * 4);
+            ueMacs[i]->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::OnDlSdu, &dlSduObs[i]));
+
+            uePhys[i]->TraceConnectWithoutContext(
+                "RxTrace",
+                MakeCallback(&PhyRxTraceObserver::OnRx, &ueRxObs[i]));
+
+            cleanup.Track(ueMacs[i]);
+            cleanup.Track(ueRrcs[i]);
+            cleanup.Track(uePhys[i]);
+            cleanup.Track(ueMob);
+
+            uePhys[i]->StartOperation();
+            Simulator::Schedule(MilliSeconds(ulStartMs[i]),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueMacs[i],
+                                Create<Packet>(8));
+        }
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&DlPairAirObserver::OnTx, &airObs));
+        enbPhy->StartOperation();
+
+        // Enqueue 16-byte CE1 DL SDUs (1 TB each: pdcch=4 ms, k0=4 ms, pdsch=32 ms, dur=40 ms)
+        // for all 3 connected UEs simultaneously at t=2557 ms so RunScheduler() at t0=2558 ms
+        // reserves TB #1 [2558, 2598), TB #2 [2599, 2639), and TB #3 [2640, 2680) with 1 ms
+        // inter-burst gaps right before the t=2561 ms periodic broadcast fires in [2558, 2566).
+        constexpr uint32_t dlBytes = 16;
+        const Time dlBatchTime = MilliSeconds(2557);
+        std::array<uint32_t, numUes> decodedNpdschBeforeBatch{};
+        Simulator::Schedule(dlBatchTime, [&]() {
+            for (size_t i = 0; i < numUes; ++i)
+            {
+                const uint16_t rntiNow = ueMacs[i]->GetRnti();
+                for (const auto& rec : ueRxObs[i].records)
+                {
+                    if (rec.rnti == rntiNow && rec.channelType == NbIotChannelType::NPDSCH &&
+                        rec.success)
+                    {
+                        decodedNpdschBeforeBatch[i]++;
+                    }
+                }
+                enbMac->EnqueueDlSdu(static_cast<uint64_t>(i + 1), Create<Packet>(dlBytes));
+            }
+        });
+
+        Simulator::Stop(Seconds(3.2));
+        Simulator::Run();
+
+        NS_TEST_ASSERT_MSG_EQ(ulSduObs.rxPackets,
+                              numUes,
+                              "Cascade: all 3 CE1 UEs must deliver initial UL trigger SDUs");
+        for (size_t i = 0; i < numUes; ++i)
+        {
+            NS_TEST_ASSERT_MSG_EQ(ueMacs[i]->IsConnected(),
+                                  true,
+                                  "Cascade: UE " << (i + 1) << " must connect before DL batch");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(airObs.CountSameCellOverlaps(1),
+                              0u,
+                              "Cascade: serving cell DL bursts must have zero temporal overlap");
+
+        uint32_t npbchInBatch = 0;
+        uint32_t sib31InBatch = 0;
+        CountBroadcastsSince(airObs.bursts, dlBatchTime, npbchInBatch, sib31InBatch);
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(npbchInBatch,
+                                    1u,
+                                    "Cascade: periodic NPBCH must still transmit on air");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(sib31InBatch,
+                                    1u,
+                                    "Cascade: periodic SIB31-NB must still transmit on air");
+
+        for (size_t i = 0; i < numUes; ++i)
+        {
+            const uint16_t rnti = ueMacs[i]->GetRnti();
+            DlDciAirBurst pdcch;
+            DlDciAirBurst pdsch;
+            const bool found = FindFirstDlPair(airObs.bursts,
+                                               dlBatchTime,
+                                               rnti,
+                                               false,
+                                               NbIotDciFormat::DCI_N1,
+                                               false,
+                                               false,
+                                               pdcch,
+                                               pdsch);
+            NS_TEST_ASSERT_MSG_EQ(found,
+                                  true,
+                                  "Cascade: UE " << (i + 1)
+                                                 << " NPDCCH+NPDSCH pair must transmit on air");
+            if (found)
+            {
+                const Time gap = pdsch.txStart - pdcch.txEnd;
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    gap,
+                    MilliSeconds(4) - MicroSeconds(500),
+                    "Cascade: UE " << (i + 1)
+                                   << " NPDCCH and NPDSCH must not be pushed back-to-back "
+                                      "(< k0=4 ms)");
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    gap,
+                    MilliSeconds(4) + MilliSeconds(2),
+                    "Cascade: UE " << (i + 1)
+                                   << " NPDSCH must not be shoved past k0 into neighboring slot "
+                                      "or SIB31-NB");
+            }
+
+            uint32_t decodedNpdschTotal = 0;
+            for (const auto& rec : ueRxObs[i].records)
+            {
+                if (rec.rnti == rnti && rec.channelType == NbIotChannelType::NPDSCH && rec.success)
+                {
+                    decodedNpdschTotal++;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                decodedNpdschTotal - decodedNpdschBeforeBatch[i],
+                1u,
+                "Cascade: UE " << (i + 1)
+                               << " PHY must authorize and decode its DL-SCH data NPDSCH without "
+                                  "silent DTX drop");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs[i].rxPackets,
+                                  1u,
+                                  "Cascade: UE " << (i + 1) << " must receive its DL SDU intact");
+            NS_TEST_EXPECT_MSG_EQ(dlSduObs[i].rxBytes,
+                                  dlBytes,
+                                  "Cascade: UE " << (i + 1) << " DL SDU bytes must match");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyLeoRecedingDlDataCe0AndCe2NoFeederDriftDrop();
+        VerifyMeoRecedingDlDataNoFeederDriftDrop();
+        VerifyLeoRecedingControlChannelsRarMsg4AndPagingNoDrop();
+        VerifyLeoRecedingBackToBackDlCascadeNoZeroGapCollapse();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for Rel-17 NB-IoT NTN geometry, timing, Doppler, and payload models.
  */
 class NbIotNtnModelTestSuite : public TestSuite
@@ -6198,6 +7518,7 @@ class NbIotNtnModelTestSuite : public TestSuite
         AddTestCase(new NbIotSib31NpdschAndDlSelfInterferenceTestCase(),
                     TestCase::Duration::QUICK);
         AddTestCase(new NbIotUeDlInterfererPreservationTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new NbIotNtnTransparentFeederDriftDlSlotTestCase(), TestCase::Duration::QUICK);
     }
 };
 
