@@ -2142,35 +2142,40 @@ class NbIotHarqUntoggledNdiDuplicateAndAckTestCase : public TestCase
         scheduleDlAttempt(860, h0NdiFalseClean, sdu3Pdu->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(905), [&]() { sduAfter6d = dlSduObs.rxPackets; });
 
-        // Step 7 (t=920, 960 ms): Feedback-disabled untoggled-NDI duplicate suppresses delivery
-        // without transmitting any NPUSCH_F2 feedback.
+        // Step 7 (t=920, 960 ms): Rel-17 NTN feedback-disabled DL-SCH TBs always carry brand-new
+        // data (no retransmissions) and bypass MAC NDI duplicate suppression without mutating
+        // HARQ 1's feedback-enabled delivery state or transmitting any NPUSCH_F2 feedback
+        // (3GPP TS 36.321 Sec. 5.3.2.2 / TR 36.763 Sec. 6.2.2).
         const NbIotDci h1FbDis = MakeTestDlDataDci(ueRnti, 1, false, 6, 3, 4, true);
         Ptr<Packet> sdu4Pdu = MakeTestDataSegmentPdu(ueRnti, ueImsi, 4, 0, true, 16);
+        Ptr<Packet> sdu4bPdu = MakeTestDataSegmentPdu(ueRnti, ueImsi, 40, 0, true, 16);
         scheduleDlAttempt(920, h1FbDis, sdu4Pdu->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(950), [&]() {
             sduAfter7a = dlSduObs.rxPackets;
             fbAfter7a = ulFbObs.feedbacks.size();
         });
-        scheduleDlAttempt(960, h1FbDis, sdu4Pdu->Copy(), highSnrLossDb);
+        scheduleDlAttempt(960, h1FbDis, sdu4bPdu->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(990), [&]() {
             sduAfter7b = dlSduObs.rxPackets;
             fbAfter7b = ulFbObs.feedbacks.size();
         });
 
         // Step 8 (t=1000, 1060, 1120, 1180 ms): Multi-segment SDU 5 (15 B + 15 B = 30 B) on
-        // toggled (HARQ 0, NDI=true) + (HARQ 1, NDI=true); untoggled retx of both segments must
-        // not re-deliver SDU 5 while still sending ACKs.
+        // toggled feedback-enabled (HARQ 0, NDI=true) + (HARQ 1, NDI=false) relative to Steps 6
+        // and 5 (Step 7 feedback-disabled TBs did not mutate HARQ 1 state); untoggled retx of
+        // both segments must not re-deliver SDU 5 while still sending ACKs.
+        const NbIotDci h1NdiFalse = MakeTestDlDataDci(ueRnti, 1, false, 6, 3);
         Ptr<Packet> sdu5Seg0 = MakeTestDataSegmentPdu(ueRnti, ueImsi, 5, 0, false, 15);
         Ptr<Packet> sdu5Seg1 = MakeTestDataSegmentPdu(ueRnti, ueImsi, 5, 1, true, 15);
         scheduleDlAttempt(1000, h0NdiTrue, sdu5Seg0->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(1045), [&]() { sduAfter8a = dlSduObs.rxPackets; });
-        scheduleDlAttempt(1060, h1NdiTrue, sdu5Seg1->Copy(), highSnrLossDb);
+        scheduleDlAttempt(1060, h1NdiFalse, sdu5Seg1->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(1105), [&]() {
             sduAfter8b = dlSduObs.rxPackets;
             bytesAfter8b = dlSduObs.rxBytes;
         });
         scheduleDlAttempt(1120, h0NdiTrue, sdu5Seg0->Copy(), highSnrLossDb);
-        scheduleDlAttempt(1180, h1NdiTrue, sdu5Seg1->Copy(), highSnrLossDb);
+        scheduleDlAttempt(1180, h1NdiFalse, sdu5Seg1->Copy(), highSnrLossDb);
         Simulator::Schedule(MilliSeconds(1225), [&]() {
             sduAfter8d = dlSduObs.rxPackets;
             bytesAfter8d = dlSduObs.rxBytes;
@@ -2282,35 +2287,36 @@ class NbIotHarqUntoggledNdiDuplicateAndAckTestCase : public TestCase
         NS_TEST_EXPECT_MSG_EQ(
             sduAfter7a,
             4u,
-            "Step 7a feedback-disabled toggled TB must deliver SDU 4 once");
+            "Step 7a feedback-disabled TB must deliver SDU 4 once");
         NS_TEST_EXPECT_MSG_EQ(fbAfter7a,
                               11u,
                               "Step 7a feedback-disabled TB must not send NPUSCH_F2");
         NS_TEST_EXPECT_MSG_EQ(
             sduAfter7b,
-            4u,
-            "Step 7b feedback-disabled untoggled retx must suppress duplicate delivery");
+            5u,
+            "Step 7b brand-new same-NDI feedback-disabled TB must deliver without NDI duplicate "
+            "suppression");
         NS_TEST_EXPECT_MSG_EQ(fbAfter7b,
                               11u,
-                              "Step 7b feedback-disabled untoggled retx must not send NPUSCH_F2");
+                              "Step 7b feedback-disabled TB must not send NPUSCH_F2");
 
         // Step 8 checks (multi-segment SDU)
-        NS_TEST_EXPECT_MSG_EQ(sduAfter8a, 4u, "Step 8a first segment alone must not complete SDU");
-        NS_TEST_EXPECT_MSG_EQ(sduAfter8b, 5u, "Step 8b second segment must complete SDU 5 once");
-        NS_TEST_EXPECT_MSG_EQ(bytesAfter8b, 118u, "Step 8b total bytes must equal 118");
+        NS_TEST_EXPECT_MSG_EQ(sduAfter8a, 5u, "Step 8a first segment alone must not complete SDU");
+        NS_TEST_EXPECT_MSG_EQ(sduAfter8b, 6u, "Step 8b second segment must complete SDU 5 once");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter8b, 134u, "Step 8b total bytes must equal 134");
         NS_TEST_EXPECT_MSG_EQ(
             sduAfter8d,
-            5u,
+            6u,
             "Step 8c/8d untoggled retx of both segments must not re-deliver multi-segment SDU");
-        NS_TEST_EXPECT_MSG_EQ(bytesAfter8d, 118u, "Step 8d total bytes must remain 118");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter8d, 134u, "Step 8d total bytes must remain 134");
 
         // Step 9 checks (post-RRC-release reset)
-        NS_TEST_EXPECT_MSG_EQ(sduAfter9a, 5u, "Step 9a failing post-release TB must not deliver");
+        NS_TEST_EXPECT_MSG_EQ(sduAfter9a, 6u, "Step 9a failing post-release TB must not deliver");
         NS_TEST_EXPECT_MSG_EQ(
             dlSduObs.rxPackets,
-            6u,
+            7u,
             "Step 9b post-release TB with same (HARQ 0, NDI=true) must deliver SDU 6 once");
-        NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxBytes, 140u, "Final delivered DL bytes must equal 140");
+        NS_TEST_EXPECT_MSG_EQ(dlSduObs.rxBytes, 156u, "Final delivered DL bytes must equal 156");
 
         // Exact NPUSCH_F2 ACK/NACK verification across all 17 feedback-enabled transmissions.
         const std::vector<std::pair<uint8_t, bool>> expectedFeedbacks = {
@@ -6361,6 +6367,1827 @@ class NbIotDlHarqPostReservationAckTimeoutTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify Rel-17 NTN feedback-disabled DL-SCH TBs are excluded from UE PHY HARQ Chase
+ * combining and UE MAC untoggled-NDI duplicate suppression (3GPP TS 36.321 Sec. 5.3.2.2,
+ * TR 36.763 Sec. 6.2.2).
+ */
+class NbIotFeedbackDisabledDlHarqExclusionTestCase : public TestCase
+{
+  public:
+    NbIotFeedbackDisabledDlHarqExclusionTestCase()
+        : TestCase("NB-IoT feedback-disabled DL exclusion from UE HARQ Chase combining and "
+                   "untoggled-NDI duplicate suppression")
+    {
+    }
+
+  private:
+    /**
+     * @brief Counting DL HARQ adapter verifying NbIotUePhy skips HARQ soft-buffer callbacks for
+     * feedback-disabled DL-SCH bursts.
+     */
+    struct CountingDlHarqAdapter
+    {
+        Ptr<NbIotHarqManager> harq;  ///< Backing HARQ manager
+        uint32_t getPriorCalls{0};   ///< Number of GetPriorSinr calls
+        uint32_t updateSinrCalls{0}; ///< Number of UpdateSinr calls
+
+        /**
+         * @brief Forward prior DL HARQ SINR lookup and count invocations.
+         *
+         * @param harqId HARQ process ID.
+         * @param ndi NDI bit.
+         * @return Stored prior linear SINR.
+         */
+        double GetPriorSinr(uint8_t harqId, bool ndi)
+        {
+            getPriorCalls++;
+            return harq ? harq->GetRxPriorSinrLinear(harqId, ndi) : 0.0;
+        }
+
+        /**
+         * @brief Forward DL HARQ soft-buffer update and count invocations.
+         *
+         * @param harqId HARQ process ID.
+         * @param ndi NDI bit.
+         * @param combinedSinrLin Combined linear SINR.
+         * @param success Decoding outcome.
+         */
+        void UpdateSinr(uint8_t harqId, bool ndi, double combinedSinrLin, bool success)
+        {
+            updateSinrCalls++;
+            if (harq)
+            {
+                harq->UpdateRxCombiningState(harqId, ndi, combinedSinrLin, success);
+            }
+        }
+    };
+
+    /**
+     * @brief Verify standalone NbIotUePhy excludes feedback-disabled DL-SCH bursts
+     * (dci.harqFeedbackDisabled=true) from Chase combining, BLER distortion, and soft-buffer
+     * callbacks.
+     */
+    void VerifyUePhyExcludesFeedbackDisabledDlNoCombining()
+    {
+        // Part A: Low-SNR (-3.0 dB) failing bursts across HARQ 0 and HARQ 1 must not accumulate
+        // Chase-combining soft SINR (+3.01 dB phantom gain) or touch HARQ callbacks.
+        {
+            PhyRxObserver rxObs;
+            CountingDlHarqAdapter harqAdapter;
+
+            constexpr double targetSinrDb = -3.0;
+            constexpr uint16_t ueRnti = 1001;
+
+            auto enbNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            auto uePhy = CreateObject<NbIotUePhy>();
+            auto dlHarq = CreateObject<NbIotHarqManager>();
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto lossModel = CreateObject<MatrixPropagationLossModel>();
+            auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            enbNode->AggregateObject(enbMob);
+            ueNode->AggregateObject(ueMob);
+
+            const NbIotDci fbDisabledH0True = MakeTestDlDataDci(ueRnti, 0, true, 13, 0, 4, true);
+            const NbIotDci fbDisabledH1False = MakeTestDlDataDci(ueRnti, 1, false, 13, 0, 4, true);
+            Ptr<Packet> pdu = MakeTestDataSegmentPdu(ueRnti, 1, 1, 0, true, 4);
+
+            SimulatorCleanupGuard cleanup;
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(dlHarq);
+            cleanup.Track(dlChannel);
+
+            enbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+
+            // Calibrate exact -3.0 dB single-repetition DL SINR over 12 tones:
+            // NPDCCH R=16 gets +7.84 dB (BLER=0), while NPDSCH MCS 13 R=1 fails deterministically.
+            const double noiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + uePhy->GetNoiseFigureDb() +
+                                    10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double lossDb = enbPhy->GetTxPowerDbm() - (noiseDbm + targetSinrDb);
+            lossModel->SetDefaultLoss(lossDb);
+
+            dlChannel->SetPropagationDelayModel(delayModel);
+            dlChannel->AddPropagationLossModel(lossModel);
+
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enbPhy->SetCellId(1);
+            enbPhy->SetMobility(enbMob);
+            enbPhy->SetTxChannel(dlChannel);
+            enbPhy->StartOperation();
+
+            // Keep dlHarq feedbackDisabled=false to verify NbIotUePhy::EndRx itself gates
+            // Chase-combining callbacks on !p->dci.harqFeedbackDisabled.
+            dlHarq->SetNumProcesses(2);
+            harqAdapter.harq = dlHarq;
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(ueRnti);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(960);
+            uePhy->SetGetDlHarqPriorSinrCallback(
+                MakeCallback(&CountingDlHarqAdapter::GetPriorSinr, &harqAdapter));
+            uePhy->SetUpdateDlHarqSinrCallback(
+                MakeCallback(&CountingDlHarqAdapter::UpdateSinr, &harqAdapter));
+            uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &rxObs));
+            uePhy->StartOperation();
+
+            auto scheduleBurst = [&](uint64_t tMs, const NbIotDci& dci) {
+                Simulator::Schedule(MilliSeconds(tMs),
+                                    &NbIotEnbPhy::SendNpdcch,
+                                    enbPhy,
+                                    dci,
+                                    static_cast<uint16_t>(16));
+                Simulator::Schedule(MilliSeconds(tMs + 20),
+                                    &NbIotEnbPhy::SendNpdsch,
+                                    enbPhy,
+                                    dci,
+                                    pdu->Copy());
+            };
+
+            scheduleBurst(10, fbDisabledH0True);
+            scheduleBurst(40, fbDisabledH0True);
+            scheduleBurst(70, fbDisabledH1False);
+            scheduleBurst(100, fbDisabledH1False);
+
+            Simulator::Stop(MilliSeconds(140));
+            Simulator::Run();
+
+            const double priorH0 = dlHarq->GetRxPriorSinrLinear(0, true);
+            const double priorH1 = dlHarq->GetRxPriorSinrLinear(1, false);
+
+            std::vector<PhyRxOutcome> npdschOutcomes;
+            for (const auto& rec : rxObs.outcomes)
+            {
+                if (rec.channelType == NbIotChannelType::NPDSCH && rec.rnti == ueRnti)
+                {
+                    npdschOutcomes.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(npdschOutcomes.size(),
+                                  4u,
+                                  "UE PHY must evaluate all 4 feedback-disabled DL NPDSCH bursts");
+            for (size_t i = 0; i < npdschOutcomes.size() && i < 4u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    npdschOutcomes[i].success,
+                    false,
+                    "MCS 13 R=1 at -3.0 dB must fail deterministically at burst " << i);
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    npdschOutcomes[i].combinedSinrDb,
+                    targetSinrDb,
+                    0.05,
+                    "Feedback-disabled DL burst " << i
+                                                  << " must not Chase-combine with prior failed TB "
+                                                     "(no +3.01 dB phantom SINR)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(harqAdapter.getPriorCalls,
+                                  0u,
+                                  "NbIotUePhy must not query DL HARQ prior SINR for "
+                                  "feedback-disabled DL bursts");
+            NS_TEST_EXPECT_MSG_EQ(harqAdapter.updateSinrCalls,
+                                  0u,
+                                  "NbIotUePhy must not update DL HARQ soft buffer for "
+                                  "feedback-disabled DL bursts");
+            NS_TEST_EXPECT_MSG_EQ_TOL(priorH0,
+                                      0.0,
+                                      1e-9,
+                                      "DL HARQ 0 soft buffer must remain empty after failed "
+                                      "feedback-disabled bursts");
+            NS_TEST_EXPECT_MSG_EQ_TOL(priorH1,
+                                      0.0,
+                                      1e-9,
+                                      "DL HARQ 1 soft buffer must remain empty after failed "
+                                      "feedback-disabled bursts");
+        }
+
+        // Part B: Marginal SNR (+5.5 dB, MCS 13 R=1, sinr50=+8.3 dB) verifies zero BLER distortion
+        // across consecutive unrelated same-NDI feedback-disabled DL bursts (true BLER ~0.989 vs
+        // illegally combined BLER ~0.417 / ~0.041).
+        {
+            PhyRxObserver rxObs;
+            CountingDlHarqAdapter harqAdapter;
+
+            constexpr double marginalSinrDb = 5.5;
+            constexpr uint16_t ueRnti = 1001;
+            const double expectedSingleTbBler =
+                1.0 / (1.0 + std::exp(1.6 * (marginalSinrDb - 8.3)));
+
+            auto enbNode = CreateObject<Node>();
+            auto ueNode = CreateObject<Node>();
+            auto enbPhy = CreateObject<NbIotEnbPhy>();
+            auto uePhy = CreateObject<NbIotUePhy>();
+            auto dlHarq = CreateObject<NbIotHarqManager>();
+            auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+            auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+            auto lossModel = CreateObject<MatrixPropagationLossModel>();
+            auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            enbNode->AggregateObject(enbMob);
+            ueNode->AggregateObject(ueMob);
+
+            const NbIotDci fbDisabledH0True = MakeTestDlDataDci(ueRnti, 0, true, 13, 0, 4, true);
+            Ptr<Packet> pdu = MakeTestDataSegmentPdu(ueRnti, 1, 1, 0, true, 4);
+
+            SimulatorCleanupGuard cleanup;
+            cleanup.Track(enbPhy);
+            cleanup.Track(uePhy);
+            cleanup.Track(dlHarq);
+            cleanup.Track(dlChannel);
+
+            enbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+            ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+
+            const double noiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + uePhy->GetNoiseFigureDb() +
+                                    10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+            const double lossDb = enbPhy->GetTxPowerDbm() - (noiseDbm + marginalSinrDb);
+            lossModel->SetDefaultLoss(lossDb);
+
+            dlChannel->SetPropagationDelayModel(delayModel);
+            dlChannel->AddPropagationLossModel(lossModel);
+
+            enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            enbPhy->SetCellId(1);
+            enbPhy->SetMobility(enbMob);
+            enbPhy->SetTxChannel(dlChannel);
+            enbPhy->StartOperation();
+
+            dlHarq->SetNumProcesses(2);
+            harqAdapter.harq = dlHarq;
+            uePhy->SetCellId(1);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(ueRnti);
+            uePhy->SetMobility(ueMob);
+            uePhy->SetChannel(dlChannel);
+            uePhy->GetErrorModel()->AssignStreams(961);
+            uePhy->SetGetDlHarqPriorSinrCallback(
+                MakeCallback(&CountingDlHarqAdapter::GetPriorSinr, &harqAdapter));
+            uePhy->SetUpdateDlHarqSinrCallback(
+                MakeCallback(&CountingDlHarqAdapter::UpdateSinr, &harqAdapter));
+            uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &rxObs));
+            uePhy->StartOperation();
+
+            for (uint64_t i = 0; i < 3; ++i)
+            {
+                const uint64_t tMs = 10 + i * 25;
+                Simulator::Schedule(MilliSeconds(tMs),
+                                    &NbIotEnbPhy::SendNpdcch,
+                                    enbPhy,
+                                    fbDisabledH0True,
+                                    static_cast<uint16_t>(4));
+                Simulator::Schedule(MilliSeconds(tMs + 8),
+                                    &NbIotEnbPhy::SendNpdsch,
+                                    enbPhy,
+                                    fbDisabledH0True,
+                                    pdu->Copy());
+            }
+
+            Simulator::Stop(MilliSeconds(100));
+            Simulator::Run();
+
+            std::vector<PhyRxOutcome> npdschOutcomes;
+            for (const auto& rec : rxObs.outcomes)
+            {
+                if (rec.channelType == NbIotChannelType::NPDSCH && rec.rnti == ueRnti)
+                {
+                    npdschOutcomes.push_back(rec);
+                }
+            }
+
+            NS_TEST_ASSERT_MSG_EQ(npdschOutcomes.size(),
+                                  3u,
+                                  "UE PHY must evaluate all 3 marginal-SNR feedback-disabled TBs");
+            for (size_t i = 0; i < npdschOutcomes.size() && i < 3u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    npdschOutcomes[i].combinedSinrDb,
+                    marginalSinrDb,
+                    0.05,
+                    "Marginal feedback-disabled TB " << i << " must remain at +5.5 dB");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    npdschOutcomes[i].bler,
+                    expectedSingleTbBler,
+                    0.005,
+                    "Marginal feedback-disabled TB "
+                        << i << " BLER must not collapse due to illegal Chase combining");
+            }
+            NS_TEST_EXPECT_MSG_EQ(harqAdapter.getPriorCalls,
+                                  0u,
+                                  "Marginal feedback-disabled bursts must not query HARQ prior");
+            NS_TEST_EXPECT_MSG_EQ(harqAdapter.updateSinrCalls,
+                                  0u,
+                                  "Marginal feedback-disabled bursts must not mutate HARQ buffer");
+        }
+    }
+
+    /**
+     * @brief Verify intervening feedback-disabled DL-SCH bursts neither consume nor wipe an active
+     * feedback-enabled DL HARQ 0 soft buffer at NbIotUePhy.
+     *
+     * @param dataNdi NDI bit of the active feedback-enabled DL data HARQ 0 TB.
+     */
+    void VerifyUePhyFeedbackDisabledIsolationFromActiveSoftBuffer(bool dataNdi)
+    {
+        PhyRxObserver rxObs;
+        CountingDlHarqAdapter harqAdapter;
+
+        constexpr double targetSinrDb = -3.0;
+        constexpr uint16_t ueRnti = 1001;
+        const double singleRepSinrLin = NbIotSpec::DbToLinear(targetSinrDb);
+
+        auto enbNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        auto uePhy = CreateObject<NbIotUePhy>();
+        auto dlHarq = CreateObject<NbIotHarqManager>();
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto lossModel = CreateObject<MatrixPropagationLossModel>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbNode->AggregateObject(enbMob);
+        ueNode->AggregateObject(ueMob);
+
+        const NbIotDci fbEnabledDci = MakeTestDlDataDci(ueRnti, 0, dataNdi, 13, 0, 4, false);
+        const NbIotDci fbDisabledSameNdiFail = MakeTestDlDataDci(ueRnti, 0, dataNdi, 13, 0, 4, true);
+        NbIotDci fbDisabledOppNdiSucc = MakeTestDlDataDci(ueRnti, 0, !dataNdi, 0, 3, 4, true);
+        fbDisabledOppNdiSucc.repetitions = 4;
+
+        Ptr<Packet> pdu = MakeTestDataSegmentPdu(ueRnti, 1, 1, 0, true, 4);
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbPhy);
+        cleanup.Track(uePhy);
+        cleanup.Track(dlHarq);
+        cleanup.Track(dlChannel);
+
+        enbMob->SetPosition(Vector(0.0, 0.0, 0.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 0.0));
+
+        const double noiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + uePhy->GetNoiseFigureDb() +
+                                10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double lossDb = enbPhy->GetTxPowerDbm() - (noiseDbm + targetSinrDb);
+        lossModel->SetDefaultLoss(lossDb);
+
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(lossModel);
+
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->StartOperation();
+
+        dlHarq->SetNumProcesses(2);
+        harqAdapter.harq = dlHarq;
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(1);
+        uePhy->SetRnti(ueRnti);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetChannel(dlChannel);
+        uePhy->GetErrorModel()->AssignStreams(962);
+        uePhy->SetGetDlHarqPriorSinrCallback(
+            MakeCallback(&CountingDlHarqAdapter::GetPriorSinr, &harqAdapter));
+        uePhy->SetUpdateDlHarqSinrCallback(
+            MakeCallback(&CountingDlHarqAdapter::UpdateSinr, &harqAdapter));
+        uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &rxObs));
+        uePhy->StartOperation();
+
+        auto scheduleBurst = [&](uint64_t tMs, const NbIotDci& dci) {
+            Simulator::Schedule(MilliSeconds(tMs),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enbPhy,
+                                dci,
+                                static_cast<uint16_t>(16));
+            Simulator::Schedule(MilliSeconds(tMs + 20),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enbPhy,
+                                dci,
+                                pdu->Copy());
+        };
+
+        scheduleBurst(10, fbEnabledDci);
+        scheduleBurst(40, fbDisabledSameNdiFail);
+        scheduleBurst(70, fbDisabledOppNdiSucc);
+        scheduleBurst(120, fbEnabledDci);
+
+        Simulator::Stop(MilliSeconds(160));
+        Simulator::Run();
+
+        const double priorAfterRetx = dlHarq->GetRxPriorSinrLinear(0, dataNdi);
+        const double expectedOppSuccSinrDb =
+            NbIotSpec::LinearToDb(singleRepSinrLin * std::pow(4.0, 0.90));
+        const double expectedRetxSinrDb = NbIotSpec::LinearToDb(2.0 * singleRepSinrLin);
+
+        std::vector<PhyRxOutcome> npdschOutcomes;
+        for (const auto& rec : rxObs.outcomes)
+        {
+            if (rec.channelType == NbIotChannelType::NPDSCH && rec.rnti == ueRnti)
+            {
+                npdschOutcomes.push_back(rec);
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(npdschOutcomes.size(),
+                              4u,
+                              "UE PHY must observe all 4 isolation NPDSCH bursts");
+        if (npdschOutcomes.size() >= 4u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(npdschOutcomes[0].success,
+                                  false,
+                                  "Feedback-enabled attempt 1 must fail to seed soft buffer");
+            NS_TEST_EXPECT_MSG_EQ_TOL(npdschOutcomes[0].combinedSinrDb,
+                                      targetSinrDb,
+                                      0.05,
+                                      "Feedback-enabled attempt 1 must match -3.0 dB");
+            NS_TEST_EXPECT_MSG_EQ(npdschOutcomes[1].success,
+                                  false,
+                                  "Intervening feedback-disabled same-NDI burst must fail");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                npdschOutcomes[1].combinedSinrDb,
+                targetSinrDb,
+                0.05,
+                "Intervening feedback-disabled same-NDI burst must not combine with active soft "
+                "buffer");
+            NS_TEST_EXPECT_MSG_EQ(
+                npdschOutcomes[2].success,
+                true,
+                "Intervening feedback-disabled opposite-NDI MCS 0 R=4 must succeed");
+            NS_TEST_EXPECT_MSG_EQ_TOL(npdschOutcomes[2].combinedSinrDb,
+                                      expectedOppSuccSinrDb,
+                                      0.05,
+                                      "Intervening feedback-disabled opposite-NDI burst must match "
+                                      "repetition-only SINR");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                npdschOutcomes[3].combinedSinrDb,
+                expectedRetxSinrDb,
+                0.05,
+                "Feedback-enabled retx must retain full +3.01 dB Chase combining after intervening "
+                "feedback-disabled bursts");
+        }
+        NS_TEST_EXPECT_MSG_EQ(harqAdapter.getPriorCalls,
+                              2u,
+                              "Only the 2 feedback-enabled bursts must query DL HARQ prior SINR");
+        NS_TEST_EXPECT_MSG_EQ(harqAdapter.updateSinrCalls,
+                              2u,
+                              "Only the 2 feedback-enabled bursts must update DL HARQ soft buffer");
+        NS_TEST_EXPECT_MSG_EQ_TOL(priorAfterRetx,
+                                  2.0 * singleRepSinrLin,
+                                  1e-3,
+                                  "Active feedback-enabled DL HARQ 0 soft buffer must accumulate "
+                                  "2x single-rep SINR");
+    }
+
+    /**
+     * @brief Verify integrated NbIotUePhy + NbIotUeMac delivers brand-new same-NDI single-segment
+     * and multi-segment DL SDUs after missed NPDCCH or HD-FDD UL TX blocking, does not illegally
+     * Chase-combine unrelated failing feedback-disabled DL TBs, and never pollutes active
+     * feedback-enabled DL MAC delivery state across clean, failed, or undersized feedback-disabled
+     * bursts.
+     */
+    void VerifyUeMacAndPhyFeedbackDisabledDlMissedDciAndMixedIsolation()
+    {
+        DlSduRxObserver dlSduObs;
+        HarqFeedbackObserver ulFbObs;
+        PhyRxObserver ueRxObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint16_t ueRnti = 1001;
+        constexpr uint32_t fixedPreamble = 7;
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueNfDb = 7.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double highSnrLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double seedFailLossDb = enbTxDbm - (dlNoiseDbm - 3.0);
+        const double deepFadeLossDb = enbTxDbm - (dlNoiseDbm - 25.0);
+
+        auto enbNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+        enbNode->AggregateObject(enbMob);
+        ueNode->AggregateObject(ueMob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(highSnrLossDb);
+        ulLoss->SetDefaultLoss(highSnrLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&HarqFeedbackObserver::OnUlTx,
+                                                           &ulFbObs));
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(963);
+        uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &ueRxObs));
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(10.0)));
+        ueRrc->SetPhy(uePhy);
+        ueRrc->SetPsmEnabled(false);
+        ueRrc->SetEdrxEnabled(false);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+        ueMac->SetFixedPreambleId(static_cast<int32_t>(fixedPreamble));
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(964);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlSduObs));
+
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        auto scheduleDlAttempt = [&](uint64_t tMs,
+                                     const NbIotDci& dci,
+                                     Ptr<Packet> pdu,
+                                     double pdschLossDb,
+                                     double pdcchLossDb = -1.0) {
+            const double actualPdcchLoss = (pdcchLossDb >= 0.0) ? pdcchLossDb : highSnrLossDb;
+            if (actualPdcchLoss != highSnrLossDb)
+            {
+                Simulator::Schedule(MilliSeconds(tMs - 1), [dlLoss, actualPdcchLoss]() {
+                    dlLoss->SetDefaultLoss(actualPdcchLoss);
+                });
+                Simulator::Schedule(MilliSeconds(tMs + 3), [dlLoss, highSnrLossDb]() {
+                    dlLoss->SetDefaultLoss(highSnrLossDb);
+                });
+            }
+            Simulator::Schedule(MilliSeconds(tMs),
+                                &NbIotEnbPhy::SendNpdcch,
+                                enbPhy,
+                                dci,
+                                static_cast<uint16_t>(2));
+            if (pdschLossDb != highSnrLossDb)
+            {
+                Simulator::Schedule(MilliSeconds(tMs + 4),
+                                    [dlLoss, pdschLossDb]() {
+                                        dlLoss->SetDefaultLoss(pdschLossDb);
+                                    });
+                Simulator::Schedule(MilliSeconds(tMs + 12),
+                                    [dlLoss, highSnrLossDb]() {
+                                        dlLoss->SetDefaultLoss(highSnrLossDb);
+                                    });
+            }
+            Simulator::Schedule(MilliSeconds(tMs + 6),
+                                &NbIotEnbPhy::SendNpdsch,
+                                enbPhy,
+                                dci,
+                                pdu);
+        };
+
+        // Initial 4-step RA to connect UE (rnti = 1001) by t = 230 ms.
+        NbIotDci pageDci;
+        Ptr<Packet> pagePkt = MakeTestPagingPduAndDci(ueImsi, pageDci);
+        NbIotDci rarDci;
+        Ptr<Packet> rarPkt = MakeTestRarPduAndDci(ueRnti, fixedPreamble, rarDci);
+        NbIotDci msg4Dci;
+        Ptr<Packet> msg4Pkt = MakeTestMsg4PduAndDci(ueRnti, ueImsi, msg4Dci);
+        scheduleDlAttempt(10, pageDci, pagePkt->Copy(), highSnrLossDb);
+        scheduleDlAttempt(180, rarDci, rarPkt->Copy(), highSnrLossDb);
+        scheduleDlAttempt(215, msg4Dci, msg4Pkt->Copy(), highSnrLossDb);
+
+        const NbIotDci h0TrueFbDis = MakeTestDlDataDci(ueRnti, 0, true, 6, 3, 4, true);
+        const NbIotDci h0FalseFbDis = MakeTestDlDataDci(ueRnti, 0, false, 6, 3, 4, true);
+        const NbIotDci h0TrueFbEn = MakeTestDlDataDci(ueRnti, 0, true, 6, 3, 4, false);
+        const NbIotDci h1TrueFbDis = MakeTestDlDataDci(ueRnti, 1, true, 6, 3, 4, true);
+        const NbIotDci h1FalseFbDis = MakeTestDlDataDci(ueRnti, 1, false, 6, 3, 4, true);
+        const NbIotDci h2TrueFbDisSeed = MakeTestDlDataDci(ueRnti, 2, true, 13, 0, 4, true);
+        const NbIotDci h2FalseFbDis = MakeTestDlDataDci(ueRnti, 2, false, 6, 3, 4, true);
+
+        NbIotDci ulBlockDci;
+        ulBlockDci.format = NbIotDciFormat::DCI_N0;
+        ulBlockDci.rnti = ueRnti;
+        ulBlockDci.mcs = 6;
+        ulBlockDci.resourceIndex = 6; // 8 ms UL TX
+        ulBlockDci.numTones = NB_IOT_NUM_SUBCARRIERS_15KHZ;
+        ulBlockDci.scs = NbIotSubcarrierSpacing::SCS_15_KHZ;
+        ulBlockDci.repetitions = 1;
+        ulBlockDci.harqProcessId = 0;
+        ulBlockDci.ndi = true;
+        ulBlockDci.tbsBits = NbIotSpec::GetUlTbsBits(ulBlockDci.mcs, ulBlockDci.resourceIndex);
+
+        uint32_t rxAfter1 = 99;
+        uint32_t bytesAfter1 = 99;
+        uint32_t rxAfter2a = 99;
+        uint32_t bytesAfter2a = 99;
+        uint32_t rxAfter2b = 99;
+        uint32_t bytesAfter2b = 99;
+        uint32_t rxAfter3Seg0 = 99;
+        uint32_t rxAfter3Seg1 = 99;
+        uint32_t bytesAfter3Seg1 = 99;
+        bool hdFddTx1Started = false;
+        uint32_t rxAfter4a = 99;
+        uint32_t bytesAfter4a = 99;
+        bool hdFddTx2Started = false;
+        size_t rxTraceBefore4b1 = 0;
+        size_t rxTraceAfter4b1 = 0;
+        size_t rxTraceBefore4b2 = 0;
+        size_t rxTraceAfter4b2 = 0;
+        size_t fbBeforeStep5 = 99;
+        uint32_t rxAfter5a = 99;
+        uint32_t bytesAfter5a = 99;
+        size_t fbAfter5a = 99;
+        uint32_t rxAfter5bDis = 99;
+        size_t fbAfter5bDis = 99;
+        uint32_t rxAfter5bRetx = 99;
+        size_t fbAfter5bRetx = 99;
+        uint32_t rxAfter5cDis = 99;
+        size_t fbAfter5cDis = 99;
+        uint32_t rxAfter5cRetx = 99;
+        size_t fbAfter5cRetx = 99;
+        uint32_t rxAfter5dDis = 99;
+        size_t fbAfter5dDis = 99;
+        uint32_t rxAfter5dRetx = 99;
+        size_t fbAfter5dRetx = 99;
+
+        // Step 1 (t=260 ms): Initial feedback-disabled DL TB #1 on (HARQ 0, NDI=true).
+        scheduleDlAttempt(260,
+                          h0TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 1, 0, true, 40),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(285), [&]() {
+            rxAfter1 = dlSduObs.rxPackets;
+            bytesAfter1 = dlSduObs.rxBytes;
+        });
+
+        // Step 2 (t=300..420 ms): TB #2 (HARQ 0, NDI=false) misses NPDCCH (-25 dB), followed by
+        // brand-new TB #3 (HARQ 0, NDI=true) and TB #4 (HARQ 0, NDI=true).
+        scheduleDlAttempt(300,
+                          h0FalseFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 99, 0, true, 20),
+                          highSnrLossDb,
+                          deepFadeLossDb);
+        scheduleDlAttempt(340,
+                          h0TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 2, 0, true, 32),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(365), [&]() {
+            rxAfter2a = dlSduObs.rxPackets;
+            bytesAfter2a = dlSduObs.rxBytes;
+        });
+        scheduleDlAttempt(380,
+                          h0TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 3, 0, true, 28),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(405), [&]() {
+            rxAfter2b = dlSduObs.rxPackets;
+            bytesAfter2b = dlSduObs.rxBytes;
+        });
+
+        // Step 3 (t=420..500 ms): Multi-segment SAR SDU 4 (15 B + 15 B = 30 B) delivered on
+        // consecutive same-NDI (HARQ 0, NDI=true, fbDisabled=true) bursts.
+        scheduleDlAttempt(420,
+                          h0TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 4, 0, false, 15),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(445), [&]() { rxAfter3Seg0 = dlSduObs.rxPackets; });
+        scheduleDlAttempt(460,
+                          h0TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 4, 1, true, 15),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(485), [&]() {
+            rxAfter3Seg1 = dlSduObs.rxPackets;
+            bytesAfter3Seg1 = dlSduObs.rxBytes;
+        });
+
+        // Step 4a (t=510..630 ms): HD-FDD UL TX blocks TB #2 (HARQ 1, NDI=false), causing NDI
+        // wraparound on brand-new TB #3 (HARQ 1, NDI=true).
+        scheduleDlAttempt(510,
+                          h1TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 5, 0, true, 24),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(548), [&]() {
+            hdFddTx1Started = uePhy->SendNpuschF1(ulBlockDci, Create<Packet>(16));
+        });
+        scheduleDlAttempt(550,
+                          h1FalseFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 98, 0, true, 20),
+                          highSnrLossDb);
+        scheduleDlAttempt(590,
+                          h1TrueFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 6, 0, true, 26),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(615), [&]() {
+            rxAfter4a = dlSduObs.rxPackets;
+            bytesAfter4a = dlSduObs.rxBytes;
+        });
+
+        // Step 4b (t=640..760 ms): Failing feedback-disabled TB #1 on fresh (HARQ 2, NDI=true) at
+        // -3.0 dB, HD-FDD UL TX blocking TB #2 (HARQ 2, NDI=false), then unrelated failing TB #3
+        // on (HARQ 2, NDI=true) at -3.0 dB -> must not Chase-combine (+3.01 dB phantom SINR).
+        Simulator::Schedule(MilliSeconds(639), [&]() { rxTraceBefore4b1 = ueRxObs.outcomes.size(); });
+        scheduleDlAttempt(640,
+                          h2TrueFbDisSeed,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 90, 0, true, 10),
+                          seedFailLossDb);
+        Simulator::Schedule(MilliSeconds(665), [&]() { rxTraceAfter4b1 = ueRxObs.outcomes.size(); });
+        Simulator::Schedule(MilliSeconds(678), [&]() {
+            hdFddTx2Started = uePhy->SendNpuschF1(ulBlockDci, Create<Packet>(16));
+        });
+        scheduleDlAttempt(680,
+                          h2FalseFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 97, 0, true, 20),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(719), [&]() { rxTraceBefore4b2 = ueRxObs.outcomes.size(); });
+        scheduleDlAttempt(720,
+                          h2TrueFbDisSeed,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 91, 0, true, 10),
+                          seedFailLossDb);
+        Simulator::Schedule(MilliSeconds(745), [&]() {
+            rxTraceAfter4b2 = ueRxObs.outcomes.size();
+            fbBeforeStep5 = ulFbObs.feedbacks.size();
+        });
+
+        // Step 5 (t=760..1180 ms): Mixed feedback-disabled / feedback-enabled MAC delivery-state
+        // and ACK/NACK isolation on HARQ 0.
+        // 5a: First feedback-enabled TB on (HARQ 0, NDI=true) must deliver cleanly (Steps 1-3 did
+        // not pollute HARQ 0 MAC delivery state) and transmit 1st ACK.
+        scheduleDlAttempt(760,
+                          h0TrueFbEn,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 7, 0, true, 22),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(805), [&]() {
+            rxAfter5a = dlSduObs.rxPackets;
+            bytesAfter5a = dlSduObs.rxBytes;
+            fbAfter5a = ulFbObs.feedbacks.size();
+        });
+
+        // 5b: Intervening CLEAN feedback-disabled TB on opposite NDI (HARQ 0, NDI=false) must
+        // deliver SDU 8 with 0 new feedbacks and leave feedback-enabled (HARQ 0, NDI=true)
+        // decoded state intact for subsequent untoggled clean retx.
+        scheduleDlAttempt(820,
+                          h0FalseFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 8, 0, true, 18),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(855), [&]() {
+            rxAfter5bDis = dlSduObs.rxPackets;
+            fbAfter5bDis = ulFbObs.feedbacks.size();
+        });
+        scheduleDlAttempt(870,
+                          h0TrueFbEn,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 7, 0, true, 22),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(915), [&]() {
+            rxAfter5bRetx = dlSduObs.rxPackets;
+            fbAfter5bRetx = ulFbObs.feedbacks.size();
+        });
+
+        // 5c: Intervening FAILED (-25 dB) feedback-disabled TB on opposite NDI (HARQ 0,
+        // NDI=false) must not clobber (HARQ 0, NDI=true) decoded state -> failing untoggled
+        // feedback-enabled retx must still transmit ACK (never NACK-after-success).
+        scheduleDlAttempt(930,
+                          h0FalseFbDis,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 92, 0, true, 18),
+                          deepFadeLossDb);
+        Simulator::Schedule(MilliSeconds(965), [&]() {
+            rxAfter5cDis = dlSduObs.rxPackets;
+            fbAfter5cDis = ulFbObs.feedbacks.size();
+        });
+        scheduleDlAttempt(980,
+                          h0TrueFbEn,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 7, 0, true, 22),
+                          deepFadeLossDb);
+        Simulator::Schedule(MilliSeconds(1025), [&]() {
+            rxAfter5cRetx = dlSduObs.rxPackets;
+            fbAfter5cRetx = ulFbObs.feedbacks.size();
+        });
+
+        // 5d: Intervening UNDERSIZED (1 B < min MAC header, +20 dB so HandleNpdschRx is always
+        // invoked with success=true and decodedData=false) feedback-disabled TB on opposite NDI
+        // (HARQ 0, NDI=false) must not clobber (HARQ 0, NDI=true) decoded state.
+        scheduleDlAttempt(1040, h0FalseFbDis, Create<Packet>(1), highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(1075), [&]() {
+            rxAfter5dDis = dlSduObs.rxPackets;
+            fbAfter5dDis = ulFbObs.feedbacks.size();
+        });
+        scheduleDlAttempt(1090,
+                          h0TrueFbEn,
+                          MakeTestDataSegmentPdu(ueRnti, ueImsi, 7, 0, true, 22),
+                          highSnrLossDb);
+        Simulator::Schedule(MilliSeconds(1135), [&]() {
+            rxAfter5dRetx = dlSduObs.rxPackets;
+            fbAfter5dRetx = ulFbObs.feedbacks.size();
+        });
+
+        Simulator::Stop(MilliSeconds(1160));
+        Simulator::Run();
+
+        auto findNpdschOutcome =
+            [&](size_t startIdx, size_t endIdx, bool& outFound) -> PhyRxOutcome {
+            outFound = false;
+            for (size_t i = startIdx; i < endIdx && i < ueRxObs.outcomes.size(); ++i)
+            {
+                if (ueRxObs.outcomes[i].channelType == NbIotChannelType::NPDSCH &&
+                    ueRxObs.outcomes[i].rnti == ueRnti)
+                {
+                    outFound = true;
+                    return ueRxObs.outcomes[i];
+                }
+            }
+            return {0, NbIotChannelType::NPDSCH, -999.0, 1.0, false};
+        };
+
+        bool found4b1 = false;
+        bool found4b2 = false;
+        const PhyRxOutcome out4b1 = findNpdschOutcome(rxTraceBefore4b1, rxTraceAfter4b1, found4b1);
+        const PhyRxOutcome out4b2 = findNpdschOutcome(rxTraceBefore4b2, rxTraceAfter4b2, found4b2);
+
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(), true, "UE must remain connected");
+        NS_TEST_ASSERT_MSG_EQ(hdFddTx1Started, true, "Step 4a blocking HD-FDD UL TX must start");
+        NS_TEST_ASSERT_MSG_EQ(hdFddTx2Started, true, "Step 4b blocking HD-FDD UL TX must start");
+
+        // Steps 1-4 checks
+        NS_TEST_EXPECT_MSG_EQ(rxAfter1, 1u, "Step 1 initial feedback-disabled DL TB must deliver");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter1, 40u, "Step 1 delivered bytes must equal 40");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter2a,
+            2u,
+            "Step 2a brand-new same-NDI DL TB after missed NPDCCH must not be dropped");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter2a, 72u, "Step 2a delivered DL bytes must equal 72");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter2b,
+            3u,
+            "Step 2b consecutive same-NDI feedback-disabled DL TB must deliver SDU 3");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter2b, 100u, "Step 2b delivered DL bytes must equal 100");
+        NS_TEST_EXPECT_MSG_EQ(rxAfter3Seg0, 3u, "Step 3 seg 0 alone must not complete SDU 4");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter3Seg1,
+            4u,
+            "Step 3 seg 1 on same-NDI feedback-disabled TB must complete multi-segment SDU 4");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter3Seg1, 130u, "Step 3 delivered DL bytes must equal 130");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter4a,
+            6u,
+            "Step 4a brand-new same-NDI DL TB after HD-FDD UL TX block must deliver SDU 6");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter4a, 180u, "Step 4a delivered DL bytes must equal 180");
+
+        NS_TEST_EXPECT_MSG_EQ(found4b1, true, "Step 4b failing DL burst 1 must be traced");
+        NS_TEST_EXPECT_MSG_EQ(found4b2, true, "Step 4b failing DL burst 2 must be traced");
+        if (found4b1 && found4b2)
+        {
+            NS_TEST_EXPECT_MSG_EQ(out4b1.success, false, "Step 4b burst 1 at -3.0 dB must fail");
+            NS_TEST_EXPECT_MSG_EQ(out4b2.success, false, "Step 4b burst 2 at -3.0 dB must fail");
+            NS_TEST_EXPECT_MSG_EQ_TOL(out4b1.combinedSinrDb,
+                                      -3.0,
+                                      0.05,
+                                      "Step 4b burst 1 must measure -3.0 dB");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                out4b2.combinedSinrDb,
+                -3.0,
+                0.05,
+                "Step 4b unrelated failing same-NDI TB after HD-FDD block must remain at -3.0 dB "
+                "(no +3.01 dB phantom Chase combining)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(fbBeforeStep5,
+                              0u,
+                              "Feedback-disabled DL Steps 1-4 must transmit 0 NPUSCH_F2 feedbacks");
+
+        // Step 5 checks (mixed feedback-disabled / feedback-enabled MAC state isolation)
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter5a,
+            7u,
+            "Step 5a first feedback-enabled TB on (HARQ 0, NDI=true) must deliver cleanly "
+            "(prior feedback-disabled TBs must not pollute MAC delivery state)");
+        NS_TEST_EXPECT_MSG_EQ(bytesAfter5a, 202u, "Step 5a delivered DL bytes must equal 202");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5a, 1u, "Step 5a must transmit 1st NPUSCH_F2 HARQ-ACK");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter5bDis,
+            8u,
+            "Step 5b intervening clean feedback-disabled TB must deliver SDU 8");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5bDis,
+                              1u,
+                              "Step 5b feedback-disabled TB must not transmit NPUSCH_F2");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter5bRetx,
+            rxAfter5bDis,
+            "Step 5b clean feedback-disabled opposite-NDI TB must not clobber active "
+            "feedback-enabled duplicate suppression");
+        NS_TEST_EXPECT_MSG_EQ(rxAfter5bRetx, 8u, "Step 5b cumulative DL SDU count must remain 8");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5bRetx, 2u, "Step 5b untoggled retx must send 2nd HARQ-ACK");
+
+        NS_TEST_EXPECT_MSG_EQ(rxAfter5cDis,
+                              8u,
+                              "Step 5c failed feedback-disabled TB must not deliver SDU");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5cDis,
+                              2u,
+                              "Step 5c failed feedback-disabled TB must not transmit NPUSCH_F2");
+        NS_TEST_EXPECT_MSG_EQ(rxAfter5cRetx,
+                              8u,
+                              "Step 5c failed untoggled retx must not deliver duplicate SDU");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5cRetx, 3u, "Step 5c failed untoggled retx must send 3rd ACK");
+
+        NS_TEST_EXPECT_MSG_EQ(rxAfter5dDis,
+                              8u,
+                              "Step 5d undersized feedback-disabled TB must not deliver SDU");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5dDis,
+                              3u,
+                              "Step 5d undersized feedback-disabled TB must not transmit NPUSCH_F2");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxAfter5dRetx,
+            rxAfter5dDis,
+            "Step 5d undersized feedback-disabled opposite-NDI TB must not clobber active "
+            "feedback-enabled duplicate suppression");
+        NS_TEST_EXPECT_MSG_EQ(rxAfter5dRetx, 8u, "Step 5d cumulative DL SDU count must remain 8");
+        NS_TEST_EXPECT_MSG_EQ(fbAfter5dRetx, 4u, "Step 5d untoggled retx must send 4th HARQ-ACK");
+
+        NS_TEST_ASSERT_MSG_EQ(ulFbObs.feedbacks.size(),
+                              4u,
+                              "Exactly 4 feedback-enabled NPUSCH_F2 ACKs must be transmitted");
+        for (size_t i = 0; i < ulFbObs.feedbacks.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ulFbObs.feedbacks[i].harqId,
+                                  0u,
+                                  "Feedback " << i << " must target HARQ 0");
+            NS_TEST_EXPECT_MSG_EQ(ulFbObs.feedbacks[i].ack,
+                                  true,
+                                  "Feedback " << i
+                                              << " must be ACK (never NACK-after-success after "
+                                                 "intervening feedback-disabled bursts)");
+        }
+    }
+
+    /**
+     * @brief Verify end-to-end NbIotEnbMac + NbIotUeMac with HarqFeedbackDisabled=true when
+     * DL TB #2 misses NPDCCH (transient jam), wrapping 1-bit NDI on brand-new TB #3 back to
+     * TB #1's NDI: UE MAC must deliver TB #3 without silent duplicate suppression.
+     */
+    void VerifyE2eFeedbackDisabledDlMissedNpdcchWraparound()
+    {
+        DlSduRxObserver dlRx;
+        HarqFeedbackObserver ulFbObs;
+
+        struct MissedDlNpdcchJammer
+        {
+            Ptr<MatrixPropagationLossModel> dlLossModel;
+            double dlNormalDb{0.0};
+            double dlJamDb{0.0};
+            std::vector<NbIotDci> unicastDlDcis;
+            bool jammedGrant2{false};
+
+            void OnDlTx(Ptr<SpectrumSignalParameters> params)
+            {
+                auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+                if (!nb)
+                {
+                    return;
+                }
+                const bool isUnicastDlData = (nb->channelType == NbIotChannelType::NPDCCH) &&
+                                             (nb->dci.format == NbIotDciFormat::DCI_N1) &&
+                                             !nb->dci.isRar && !nb->dci.isMsg4 &&
+                                             (nb->rnti != 0) && (nb->rnti != NB_IOT_SI_RNTI);
+                if (isUnicastDlData)
+                {
+                    unicastDlDcis.push_back(nb->dci);
+                    if (!jammedGrant2 && unicastDlDcis.size() == 2u)
+                    {
+                        jammedGrant2 = true;
+                        dlLossModel->SetDefaultLoss(dlJamDb);
+                        Ptr<MatrixPropagationLossModel> lossPtr = dlLossModel;
+                        const double restoreDb = dlNormalDb;
+                        Simulator::Schedule(nb->duration, [lossPtr, restoreDb]() {
+                            lossPtr->SetDefaultLoss(restoreDb);
+                        });
+                    }
+                }
+            }
+        };
+
+        MissedDlNpdcchJammer jammer;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double dlJamLossDb = enbTxDbm - (dlNoiseDbm - 30.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto enbNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+        enbNode->AggregateObject(enbMob);
+        ueNode->AggregateObject(ueMob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlNormalLossDb);
+        ulLoss->SetDefaultLoss(ulNormalLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(965);
+
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetNumHarqProcesses(1);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetHarqFeedbackDisabled(true);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(10.0)));
+        enbMac->SetPhy(enbPhy);
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(966);
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(10.0)));
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(967);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        jammer.dlLossModel = dlLoss;
+        jammer.dlNormalDb = dlNormalLossDb;
+        jammer.dlJamDb = dlJamLossDb;
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&MissedDlNpdcchJammer::OnDlTx, &jammer));
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&HarqFeedbackObserver::OnUlTx,
+                                                           &ulFbObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        // Connect UE via initial UL SDU, then stream 4 DL SDUs on HARQ 0 (NDI: T, F[jam], T, F).
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(32));
+        Simulator::Schedule(MilliSeconds(400),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(40));
+        Simulator::Schedule(MilliSeconds(550),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(50));
+        Simulator::Schedule(MilliSeconds(700),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(36));
+        Simulator::Schedule(MilliSeconds(850),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(44));
+
+        Simulator::Stop(Seconds(1.2));
+        Simulator::Run();
+
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(),
+                              true,
+                              "UE must connect and remain connected during E2E DL transfer");
+        NS_TEST_ASSERT_MSG_EQ(jammer.jammedGrant2,
+                              true,
+                              "Test jammer must drop DL TB #2 NPDCCH (HARQ 0, NDI=false)");
+        NS_TEST_ASSERT_MSG_EQ(jammer.unicastDlDcis.size(),
+                              4u,
+                              "eNB must transmit 4 unicast DL DCI_N1 assignments");
+        if (jammer.unicastDlDcis.size() >= 4u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(jammer.unicastDlDcis[0].ndi, true, "DL TB #1 NDI must be true");
+            NS_TEST_EXPECT_MSG_EQ(jammer.unicastDlDcis[1].ndi,
+                                  false,
+                                  "Jammed DL TB #2 NDI must be false");
+            NS_TEST_EXPECT_MSG_EQ(jammer.unicastDlDcis[2].ndi,
+                                  true,
+                                  "DL TB #3 NDI must wrap back to true");
+            NS_TEST_EXPECT_MSG_EQ(jammer.unicastDlDcis[3].ndi, false, "DL TB #4 NDI must be false");
+        }
+        for (size_t i = 0; i < jammer.unicastDlDcis.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(jammer.unicastDlDcis[i].harqFeedbackDisabled,
+                                  true,
+                                  "DL DCI " << i << " must advertise harqFeedbackDisabled=true");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRx.rxPackets,
+            3u,
+            "UE MAC must deliver SDU #1, wrapped same-NDI SDU #3, and SDU #4 (skipping jammed #2)");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes,
+                              120u,
+                              "Total delivered DL SDU bytes must equal 40 + 36 + 44 = 120");
+        if (dlRx.sizes.size() == 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[0], 40u, "First delivered DL SDU must be 40 B");
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[1],
+                                  36u,
+                                  "Second delivered DL SDU must be wrapped same-NDI 36 B TB #3");
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[2], 44u, "Third delivered DL SDU must be 44 B");
+        }
+        NS_TEST_EXPECT_MSG_EQ(ulFbObs.feedbacks.size(),
+                              0u,
+                              "Feedback-disabled DL mode must transmit 0 NPUSCH_F2 feedbacks");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 4u, "DL newTxCount must equal 4");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.feedbackDisabledTxCount,
+                              4u,
+                              "DL feedbackDisabledTxCount must equal 4");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 0u, "DL ackCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 0u, "DL nackCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 0u, "DL retxCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "DL droppedCount must be 0");
+    }
+
+    /**
+     * @brief Verify end-to-end converse under HarqFeedbackDisabled=true: when DL TB #1 fails on
+     * NPDSCH (-3.0 dB) and TB #2 misses NPDCCH, NbIotUePhy::EndRx must not illegally Chase-combine
+     * TB #1's soft SINR into unrelated brand-new TB #3 (same HARQ process & wrapped NDI).
+     */
+    void VerifyE2eFeedbackDisabledDlNoChaseCombiningAfterMissedNpdcch()
+    {
+        DlSduRxObserver dlRx;
+        HarqFeedbackObserver ulFbObs;
+        PhyRxObserver ueRxObs;
+
+        struct E2eDlFadeAndJamController
+        {
+            Ptr<MatrixPropagationLossModel> dlLossModel;
+            double dlNormalDb{0.0};
+            double dlFailPdschDb{0.0};
+            double dlJamPdcchDb{0.0};
+            std::vector<NbIotDci> unicastDlDcis;
+            uint32_t unicastNpdschCount{0};
+
+            void OnDlTx(Ptr<SpectrumSignalParameters> params)
+            {
+                auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+                if (!nb)
+                {
+                    return;
+                }
+                const bool isUnicastDlData = (nb->dci.format == NbIotDciFormat::DCI_N1) &&
+                                             !nb->dci.isRar && !nb->dci.isMsg4 &&
+                                             (nb->rnti != 0) && (nb->rnti != NB_IOT_SI_RNTI);
+                if (!isUnicastDlData)
+                {
+                    return;
+                }
+                if (nb->channelType == NbIotChannelType::NPDCCH)
+                {
+                    unicastDlDcis.push_back(nb->dci);
+                    if (unicastDlDcis.size() == 2u)
+                    {
+                        dlLossModel->SetDefaultLoss(dlJamPdcchDb);
+                        Ptr<MatrixPropagationLossModel> lossPtr = dlLossModel;
+                        const double restoreDb = dlNormalDb;
+                        Simulator::Schedule(nb->duration, [lossPtr, restoreDb]() {
+                            lossPtr->SetDefaultLoss(restoreDb);
+                        });
+                    }
+                }
+                else if (nb->channelType == NbIotChannelType::NPDSCH)
+                {
+                    unicastNpdschCount++;
+                    if (unicastNpdschCount == 1u || unicastNpdschCount == 3u)
+                    {
+                        dlLossModel->SetDefaultLoss(dlFailPdschDb);
+                        Ptr<MatrixPropagationLossModel> lossPtr = dlLossModel;
+                        const double restoreDb = dlNormalDb;
+                        Simulator::Schedule(nb->duration, [lossPtr, restoreDb]() {
+                            lossPtr->SetDefaultLoss(restoreDb);
+                        });
+                    }
+                }
+            }
+        };
+
+        E2eDlFadeAndJamController ctrl;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double dlFailPdschLossDb = enbTxDbm - (dlNoiseDbm - 3.0);
+        const double dlJamPdcchLossDb = enbTxDbm - (dlNoiseDbm - 30.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto enbNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+        enbNode->AggregateObject(enbMob);
+        ueNode->AggregateObject(ueMob);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlNormalLossDb);
+        ulLoss->SetDefaultLoss(ulNormalLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto ceConfigs = NbIotSpec::GetDefaultTerrestrialCeConfigs();
+        ceConfigs[0].npdcchRepetitions = 2;
+        ceConfigs[0].npdschRepetitions = 1;
+        ceConfigs[0].defaultDlMcs = 13;
+        ceConfigs[0].defaultDlSfIndex = 3;
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(enbMob);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(968);
+
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ceConfigs);
+        enbMac->SetNumHarqProcesses(1);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetHarqFeedbackDisabled(true);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(10.0)));
+        enbMac->SetPhy(enbPhy);
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(969);
+        uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &ueRxObs));
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(10.0)));
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetCeConfigs(ceConfigs);
+        ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(970);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        ctrl.dlLossModel = dlLoss;
+        ctrl.dlNormalDb = dlNormalLossDb;
+        ctrl.dlFailPdschDb = dlFailPdschLossDb;
+        ctrl.dlJamPdcchDb = dlJamPdcchLossDb;
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&E2eDlFadeAndJamController::OnDlTx,
+                                                           &ctrl));
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&HarqFeedbackObserver::OnUlTx,
+                                                           &ulFbObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(32));
+        Simulator::Schedule(MilliSeconds(400),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+        Simulator::Schedule(MilliSeconds(550),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+        Simulator::Schedule(MilliSeconds(700),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+
+        Simulator::Stop(Seconds(1.0));
+        Simulator::Run();
+
+        const uint16_t ueRnti = ueMac->GetRnti();
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        std::vector<PhyRxOutcome> dataNpdschOutcomes;
+        for (const auto& rec : ueRxObs.outcomes)
+        {
+            if (rec.channelType == NbIotChannelType::NPDSCH && rec.rnti == ueRnti &&
+                rec.combinedSinrDb < 10.0)
+            {
+                dataNpdschOutcomes.push_back(rec);
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(), true, "UE must remain connected");
+        NS_TEST_ASSERT_MSG_EQ(ctrl.unicastDlDcis.size(),
+                              3u,
+                              "eNB must transmit 3 unicast DL DCI_N1 assignments");
+        if (ctrl.unicastDlDcis.size() >= 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ctrl.unicastDlDcis[0].ndi, true, "TB #1 NDI must be true");
+            NS_TEST_EXPECT_MSG_EQ(ctrl.unicastDlDcis[1].ndi,
+                                  false,
+                                  "Missed TB #2 NDI must be false");
+            NS_TEST_EXPECT_MSG_EQ(ctrl.unicastDlDcis[2].ndi,
+                                  true,
+                                  "TB #3 NDI must wrap back to true");
+        }
+        NS_TEST_ASSERT_MSG_EQ(
+            dataNpdschOutcomes.size(),
+            2u,
+            "UE PHY must trace only failing TB #1 and TB #3 NPDSCH (TB #2 NPDCCH was missed)");
+        if (dataNpdschOutcomes.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dataNpdschOutcomes[0].success, false, "TB #1 at -3.0 dB must fail");
+            NS_TEST_EXPECT_MSG_EQ(dataNpdschOutcomes[1].success, false, "TB #3 at -3.0 dB must fail");
+            NS_TEST_EXPECT_MSG_EQ_TOL(dataNpdschOutcomes[0].combinedSinrDb,
+                                      -3.0,
+                                      0.1,
+                                      "TB #1 must measure -3.0 dB");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                dataNpdschOutcomes[1].combinedSinrDb,
+                -3.0,
+                0.1,
+                "Unrelated brand-new TB #3 after missed TB #2 must measure -3.0 dB "
+                "(no +3.01 dB illegal Chase combining from TB #1)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 0u, "No failing/missed DL SDU may be delivered");
+        NS_TEST_EXPECT_MSG_EQ(ulFbObs.feedbacks.size(),
+                              0u,
+                              "Feedback-disabled failing DL TBs must send 0 NPUSCH_F2 feedbacks");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 0u, "Feedback-disabled DL must never retransmit");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 0u, "Feedback-disabled DL must record 0 NACKs");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 0u, "Feedback-disabled DL must record 0 ACKs");
+    }
+
+    /**
+     * @brief Verify Rel-17 NTN GEO Transparent mode (feederDelay > 100 ms) with
+     * HarqFeedbackDisabled=true across NTN visibility loss: delivers wrapped same-NDI brand-new
+     * DL TB #3 cleanly and does not illegally Chase-combine unrelated failing DL TB #4 into TB #6.
+     */
+    void VerifyNtnTransparentGeoFeedbackDisabledDlAndVisibilityLoss()
+    {
+        DlSduRxObserver dlRx;
+        HarqFeedbackObserver ulFbObs;
+        PhyRxObserver ueRxObs;
+
+        struct GeoVisibilityAndFadeController
+        {
+            Ptr<NbIotNtnModel> ntnModel;
+            Ptr<MatrixPropagationLossModel> dlLossModel;
+            Time serviceDelay{Seconds(0)};
+            double dlNormalDb{0.0};
+            double dlFailPdschDb{0.0};
+            std::vector<NbIotDci> unicastDlDcis;
+            uint32_t unicastNpdschCount{0};
+
+            void OnDlTx(Ptr<SpectrumSignalParameters> params)
+            {
+                auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+                if (!nb)
+                {
+                    return;
+                }
+                const bool isUnicastDlData = (nb->dci.format == NbIotDciFormat::DCI_N1) &&
+                                             !nb->dci.isRar && !nb->dci.isMsg4 &&
+                                             (nb->rnti != 0) && (nb->rnti != NB_IOT_SI_RNTI);
+                if (!isUnicastDlData)
+                {
+                    return;
+                }
+                if (nb->channelType == NbIotChannelType::NPDCCH)
+                {
+                    unicastDlDcis.push_back(nb->dci);
+                    // Simulate transient NTN visibility outage covering UE arrival/EndRx of
+                    // TB #2 and TB #5 (after serviceDelay propagation on dlChannel).
+                    if (unicastDlDcis.size() == 2u || unicastDlDcis.size() == 5u)
+                    {
+                        Ptr<NbIotNtnModel> ntnPtr = ntnModel;
+                        const Time outageStart =
+                            std::max(Seconds(0), serviceDelay - MilliSeconds(5));
+                        Simulator::Schedule(outageStart,
+                                            [ntnPtr]() { ntnPtr->SetMinElevationDeg(85.0); });
+                        Simulator::Schedule(serviceDelay + MilliSeconds(40),
+                                            [ntnPtr]() { ntnPtr->SetMinElevationDeg(10.0); });
+                    }
+                }
+                else if (nb->channelType == NbIotChannelType::NPDSCH)
+                {
+                    unicastNpdschCount++;
+                    // Fade TB #4 and TB #6 NPDSCH at StartRx (after serviceDelay, strictly after
+                    // their paired NPDCCH finished at UE) so both fail deterministically at -3 dB.
+                    if (unicastNpdschCount == 4u || unicastNpdschCount == 6u)
+                    {
+                        Ptr<MatrixPropagationLossModel> lossPtr = dlLossModel;
+                        const double failDb = dlFailPdschDb;
+                        const double restoreDb = dlNormalDb;
+                        const Time fadeStart =
+                            std::max(Seconds(0), serviceDelay - MilliSeconds(2));
+                        Simulator::Schedule(fadeStart, [lossPtr, failDb]() {
+                            lossPtr->SetDefaultLoss(failDb);
+                        });
+                        Simulator::Schedule(serviceDelay + nb->duration + MilliSeconds(5),
+                                            [lossPtr, restoreDb]() {
+                                                lossPtr->SetDefaultLoss(restoreDb);
+                                            });
+                    }
+                }
+            }
+        };
+
+        GeoVisibilityAndFadeController ctrl;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double dlFailPdschLossDb = enbTxDbm - (dlNoiseDbm - 3.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto satNode = CreateObject<Node>();
+        auto gwNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        NbIotHelper::InstallGeoSatelliteMobility(satNode, 128.0, 35786.0);
+        NbIotHelper::InstallGroundGeocentricMobility(gwNode, 37.5, 127.0, 0.0);
+        NbIotHelper::InstallGroundGeocentricMobility(ueNode, 35.1, 129.0, 0.0);
+
+        auto satMob = satNode->GetObject<MobilityModel>();
+        auto gwMob = gwNode->GetObject<MobilityModel>();
+        auto ueMob = ueNode->GetObject<MobilityModel>();
+
+        auto ntnModel = CreateObject<NbIotNtnModel>();
+        ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+        ntnModel->SetOrbitType(NbIotNtnOrbitType::GEO);
+        ntnModel->SetSatelliteMobility(satMob);
+        ntnModel->SetGatewayMobility(gwMob);
+        ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+        ntnModel->SetMinElevationDeg(10.0);
+        ntnModel->SetGnssPreCompensationEnabled(true);
+        ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+        ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+        ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+        ntnModel->AssignStreams(971);
+
+        const Time feederDelay = ntnModel->ComputeFeederOneWayDelay();
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlNormalLossDb);
+        ulLoss->SetDefaultLoss(ulNormalLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto ntnCeConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::GEO);
+        ntnCeConfigs[0].npdcchRepetitions = 2;
+        ntnCeConfigs[0].npdschRepetitions = 1;
+        ntnCeConfigs[0].defaultDlMcs = 13;
+        ntnCeConfigs[0].defaultDlSfIndex = 3;
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(gwMob);
+        enbPhy->SetNtnModel(ntnModel);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(972);
+
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ntnCeConfigs);
+        enbMac->SetNumHarqProcesses(1);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetHarqFeedbackDisabled(true);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+        enbMac->SetPhy(enbPhy);
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetNtnModel(ntnModel);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(973);
+        uePhy->TraceConnectWithoutContext("RxTrace", MakeCallback(&PhyRxObserver::OnRx, &ueRxObs));
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetCeConfigs(ntnCeConfigs);
+        ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(974);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        ctrl.ntnModel = ntnModel;
+        ctrl.dlLossModel = dlLoss;
+        ctrl.serviceDelay = delayModel->GetDelay(satMob, ueMob);
+        ctrl.dlNormalDb = dlNormalLossDb;
+        ctrl.dlFailPdschDb = dlFailPdschLossDb;
+
+        SimulatorCleanupGuard cleanup;
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(ntnModel);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&GeoVisibilityAndFadeController::OnDlTx,
+                                                           &ctrl));
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&HarqFeedbackObserver::OnUlTx,
+                                                           &ulFbObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        // Connect UE via initial UL SDU after initial t=1 ms SIB31-NB arrives.
+        Simulator::Schedule(MilliSeconds(400),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(32));
+
+        // Phase A (t=2.0, 2.6, 3.2 s): TB #1 (NDI=T, 42 B) delivers; TB #2 (NDI=F, 38 B) hits
+        // NTN visibility outage; TB #3 (NDI=T, 46 B) wraps and must deliver cleanly.
+        Simulator::Schedule(MilliSeconds(2000),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(42));
+        Simulator::Schedule(MilliSeconds(2600),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(38));
+        Simulator::Schedule(MilliSeconds(3200),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(46));
+
+        // Phase B (t=3.8, 4.4, 5.0 s): TB #4 (NDI=F) fails NPDSCH (-3 dB); TB #5 (NDI=T) hits
+        // NTN visibility outage; TB #6 (NDI=F) fails NPDSCH (-3 dB) without Chase combining TB #4.
+        Simulator::Schedule(MilliSeconds(3800),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+        Simulator::Schedule(MilliSeconds(4400),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+        Simulator::Schedule(MilliSeconds(5000),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(24));
+
+        Simulator::Stop(Seconds(6.0));
+        Simulator::Run();
+
+        const uint16_t ueRnti = ueMac->GetRnti();
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        std::vector<PhyRxOutcome> failingNpdschOutcomes;
+        for (const auto& rec : ueRxObs.outcomes)
+        {
+            if (rec.channelType == NbIotChannelType::NPDSCH && rec.rnti == ueRnti &&
+                rec.combinedSinrDb < 10.0)
+            {
+                failingNpdschOutcomes.push_back(rec);
+            }
+        }
+
+        NS_TEST_ASSERT_MSG_GT(feederDelay,
+                              MilliSeconds(100),
+                              "GEO NTN Transparent feeder one-way delay must exceed 100 ms");
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(),
+                              true,
+                              "GEO NTN UE must complete initial RA and remain connected");
+        NS_TEST_ASSERT_MSG_EQ(ctrl.unicastDlDcis.size(),
+                              6u,
+                              "GEO NTN eNB must transmit all 6 unicast DL DCI_N1 grants");
+        for (size_t i = 0; i < ctrl.unicastDlDcis.size() && i < 6u; ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ctrl.unicastDlDcis[i].harqFeedbackDisabled,
+                                  true,
+                                  "GEO DL DCI " << i << " must advertise harqFeedbackDisabled=true");
+            NS_TEST_EXPECT_MSG_EQ(ctrl.unicastDlDcis[i].ndi,
+                                  (i % 2u == 0u),
+                                  "GEO DL DCI " << i << " must toggle 1-bit NDI on HARQ 0");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRx.rxPackets,
+            2u,
+            "GEO NTN UE MAC must deliver both SDU #1 and wrapped same-NDI SDU #3 after TB #2 "
+            "visibility loss");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, 88u, "GEO delivered DL bytes must equal 42 + 46 = 88");
+        if (dlRx.sizes.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[0], 42u, "GEO first delivered DL SDU must be 42 B");
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[1],
+                                  46u,
+                                  "GEO second delivered DL SDU must be wrapped same-NDI 46 B TB #3");
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(
+            failingNpdschOutcomes.size(),
+            2u,
+            "GEO UE PHY must trace both failing NPDSCH bursts (TB #4 and TB #6)");
+        if (failingNpdschOutcomes.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(failingNpdschOutcomes[0].success, false, "GEO TB #4 must fail");
+            NS_TEST_EXPECT_MSG_EQ(failingNpdschOutcomes[1].success, false, "GEO TB #6 must fail");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                failingNpdschOutcomes[1].combinedSinrDb,
+                failingNpdschOutcomes[0].combinedSinrDb,
+                0.1,
+                "GEO unrelated failing same-NDI TB #6 after TB #5 visibility loss must not "
+                "Chase-combine TB #4 (+3.01 dB phantom SINR)");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(ulFbObs.feedbacks.size(),
+                              0u,
+                              "GEO feedback-disabled DL mode must transmit 0 NPUSCH_F2 feedbacks");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 6u, "GEO DL newTxCount must equal 6");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.feedbackDisabledTxCount,
+                              6u,
+                              "GEO DL feedbackDisabledTxCount must equal 6");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 0u, "GEO DL ackCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 0u, "GEO DL nackCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 0u, "GEO DL retxCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "GEO DL droppedCount must be 0");
+    }
+
+    void DoRun() override
+    {
+        VerifyUePhyExcludesFeedbackDisabledDlNoCombining();
+        VerifyUePhyFeedbackDisabledIsolationFromActiveSoftBuffer(true);
+        VerifyUePhyFeedbackDisabledIsolationFromActiveSoftBuffer(false);
+        VerifyUeMacAndPhyFeedbackDisabledDlMissedDciAndMixedIsolation();
+        VerifyE2eFeedbackDisabledDlMissedNpdcchWraparound();
+        VerifyE2eFeedbackDisabledDlNoChaseCombiningAfterMissedNpdcch();
+        VerifyNtnTransparentGeoFeedbackDisabledDlAndVisibilityLoss();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for NB-IoT HARQ, PSM/eDRX RRC, and energy model.
  */
 class NbIotHarqAndEnergyTestSuite : public TestSuite
@@ -6380,6 +8207,8 @@ class NbIotHarqAndEnergyTestSuite : public TestSuite
         AddTestCase(new NbIotFeedbackDisabledUlHarqExclusionTestCase(),
                     TestCase::Duration::QUICK);
         AddTestCase(new NbIotDlHarqPostReservationAckTimeoutTestCase(),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new NbIotFeedbackDisabledDlHarqExclusionTestCase(),
                     TestCase::Duration::QUICK);
     }
 };
