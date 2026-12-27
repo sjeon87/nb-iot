@@ -3064,13 +3064,20 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
     const bool decodedData = success && hasHdr &&
                              (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT) &&
                              (hdr.GetRnti() == 0 || hdr.GetRnti() == m_rnti);
-    const bool alreadyDecoded =
-        m_dlHarq ? m_dlHarq->RecordRxMacOutcome(harqId, ndi, decodedData) : false;
+    // Per 3GPP TS 36.321 Sec. 5.3.2.2 and TR 36.763 Sec. 6.2.2, Rel-17 NTN feedback-disabled DL
+    // grants always carry new TBs without retransmissions, so exclude them from HARQ delivery-state
+    // updates and untoggled-NDI duplicate suppression.
+    const bool dlHarqFeedbackEnabled =
+        !pendingDlDci.harqFeedbackDisabled &&
+        (!m_dlHarq || !m_dlHarq->IsProcessFeedbackDisabled(harqId));
+    const bool alreadyDecoded = (dlHarqFeedbackEnabled && m_dlHarq)
+                                    ? m_dlHarq->RecordRxMacOutcome(harqId, ndi, decodedData)
+                                    : false;
     // Per 3GPP TS 36.321 Sec. 5.3.2.2, an untoggled-NDI retransmission of an already-decoded TB
     // still generates ACK (never NACK-after-success) and suppresses duplicate MAC PDU delivery.
     const bool harqAck = decodedData || alreadyDecoded;
 
-    if (!pendingDlDci.harqFeedbackDisabled && m_phy)
+    if (dlHarqFeedbackEnabled && m_phy)
     {
         const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(m_ceLevel)];
         // Allocate top subcarrier of PRB for NPUSCH Format 2 to avoid colliding with data tones
@@ -3107,16 +3114,33 @@ NbIotUeMac::HandleNpdschRx(uint8_t harqId,
 double
 NbIotUeMac::GetDlHarqPriorSinr(uint8_t harqId, bool ndi)
 {
-    return m_dlHarq ? m_dlHarq->GetRxPriorSinrLinear(harqId, ndi) : 0.0;
+    if (!m_dlHarq || m_dlHarq->IsProcessFeedbackDisabled(harqId))
+    {
+        return 0.0;
+    }
+    if (auto it = m_pendingDlDataDcis.find(harqId);
+        it != m_pendingDlDataDcis.end() && it->second.expiresAt >= Simulator::Now() &&
+        it->second.dci.ndi == ndi && it->second.dci.harqFeedbackDisabled)
+    {
+        return 0.0;
+    }
+    return m_dlHarq->GetRxPriorSinrLinear(harqId, ndi);
 }
 
 void
 NbIotUeMac::UpdateDlHarqSinr(uint8_t harqId, bool ndi, double combinedSinrLinear, bool success)
 {
-    if (m_dlHarq)
+    if (!m_dlHarq || m_dlHarq->IsProcessFeedbackDisabled(harqId))
     {
-        m_dlHarq->UpdateRxCombiningState(harqId, ndi, combinedSinrLinear, success);
+        return;
     }
+    if (auto it = m_pendingDlDataDcis.find(harqId);
+        it != m_pendingDlDataDcis.end() && it->second.expiresAt >= Simulator::Now() &&
+        it->second.dci.ndi == ndi && it->second.dci.harqFeedbackDisabled)
+    {
+        return;
+    }
+    m_dlHarq->UpdateRxCombiningState(harqId, ndi, combinedSinrLinear, success);
 }
 
 bool
