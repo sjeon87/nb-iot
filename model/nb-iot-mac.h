@@ -328,12 +328,24 @@ class NbIotEnbMac : public Object
     uint32_t GetActiveKOffsetMs() const;
 
     /**
-     * @brief Find earliest DL TX time at eNB that respects m_dlBusyUntil and UE HD-FDD windows.
+     * @brief Find earliest DL TX time at eNB that respects m_dlBusyUntil, booked PHY broadcast
+     * slots, and UE HD-FDD UL TX windows.
+     *
+     * When a feedback-enabled DL transmission is reserved (ackWindowDurationMs > 0), also ensures
+     * the predicted UE NPUSCH Format 2 HARQ-ACK window does not overlap an already booked UE UL
+     * TX window.
+     *
      * @param ueCtx Target UE context (may be nullptr for broadcast/RAR).
      * @param dlTotalDurationMs Total NPDCCH + k0 + NPDSCH duration in ms.
+     * @param ackDelayMs Delay k1 from NPDSCH end to UE NPUSCH Format 2 HARQ-ACK start in ms.
+     * @param ackWindowDurationMs Predicted UE NPUSCH Format 2 + switch window in ms (0 if no
+     * HARQ-ACK feedback is expected).
      * @return Earliest DL TX start time at eNB.
      */
-    Time ReserveDlSlot(UeContext* ueCtx, double dlTotalDurationMs);
+    Time ReserveDlSlot(UeContext* ueCtx,
+                       double dlTotalDurationMs,
+                       double ackDelayMs = 0.0,
+                       double ackWindowDurationMs = 0.0);
 
     /**
      * @brief Record a predicted UE UL TX window so eNB avoids scheduling overlapping DL.
@@ -345,11 +357,40 @@ class NbIotEnbMac : public Object
 
     /**
      * @brief Schedule a DL NPDCCH + NPDSCH transmission pair for a UE.
+     *
+     * @param ueCtx Target UE context.
+     * @param dci Downlink scheduling DCI.
+     * @param macPdu MAC PDU to transmit on NPDSCH.
+     * @param npdcchReps NPDCCH repetition count.
+     * @param reservedTxStart Optional pre-reserved eNB TX start time from ReserveDlSlot();
+     * when omitted, ReserveDlSlot() is invoked internally.
      */
     void ScheduleDlTransmission(UeContext& ueCtx,
                                 const NbIotDci& dci,
                                 Ptr<Packet> macPdu,
-                                uint16_t npdcchReps);
+                                uint16_t npdcchReps,
+                                std::optional<Time> reservedTxStart = std::nullopt);
+
+    /**
+     * @brief Reserve a DL slot, arm post-reservation HARQ-ACK timeout, record the HARQ
+     * transaction, and schedule NPDCCH + NPDSCH for a DL new transmission or retransmission.
+     *
+     * Per 3GPP TS 36.321 Sec. 5.3.1 and TS 36.213 Sec. 16.4.2, the HARQ-ACK wait timeout is
+     * anchored to the post-reservation eNB txStart returned by ReserveDlSlot() so deferral past
+     * UE HD-FDD UL TX windows or booked PHY broadcast slots never triggers premature timeout.
+     *
+     * @param ueCtx Target UE context.
+     * @param harqId DL HARQ process ID.
+     * @param dci Downlink scheduling DCI for new transmissions (ignored when isRetx is true).
+     * @param macPdu MAC PDU for new transmissions (nullptr when isRetx is true).
+     * @param isRetx True to retransmit the buffered TB on harqId; false for a new TB.
+     * @return True if the transmission was scheduled; false otherwise.
+     */
+    bool ScheduleDlHarqTx(UeContext& ueCtx,
+                          uint8_t harqId,
+                          NbIotDci dci,
+                          Ptr<Packet> macPdu,
+                          bool isRetx);
 
     /**
      * @brief Schedule a UL grant DCI N0 on NPDCCH for a UE.
