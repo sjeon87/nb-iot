@@ -1140,10 +1140,12 @@ NbIotEnbPhy::EndRx(uint64_t rxId)
         NbIotSpectrumValueHelper::IntegratePowerWatts(m_noisePsd, rx.rxStartBand, rx.rxNumBands);
     const double singleRepSinrLin = signalW / std::max(noiseW + interfW, 1e-30);
 
-    // Only scheduled UL-SCH data/granted-BSR bursts participate in UL data HARQ Chase combining;
-    // Msg3 is scheduled by RAR outside data UL HARQ processes (3GPP TS 36.321 Sec. 5.1.4/5.4.2).
-    const bool isUlDataHarq =
-        (p->channelType == NbIotChannelType::NPUSCH_F1) && !p->dci.isMsg3 && (p->rnti != 0);
+    // Only scheduled feedback-enabled UL-SCH data/granted-BSR bursts participate in UL data HARQ
+    // Chase combining; Msg3 is scheduled by RAR outside data UL HARQ processes (3GPP TS 36.321
+    // Sec. 5.1.4/5.4.2), and Rel-17 NTN feedback-disabled UL grants always carry new TBs without
+    // retransmissions (3GPP TS 36.321 Sec. 5.4.2.2 / TR 36.763 Sec. 6.2.2).
+    const bool isUlDataHarq = (p->channelType == NbIotChannelType::NPUSCH_F1) && !p->dci.isMsg3 &&
+                              !p->dci.harqFeedbackDisabled && (p->rnti != 0);
 
     double priorSinrLin = 0.0;
     if (isUlDataHarq && !m_getUlHarqSinrCb.IsNull())

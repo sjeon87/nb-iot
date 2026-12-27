@@ -890,9 +890,15 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
         }
     };
 
-    auto matchesActiveUlHarq = [&ctx, harqId, ndi]() {
-        if (!ctx.ulHarq || ctx.ulHarq->IsProcessFeedbackDisabled(harqId) ||
-            harqId >= ctx.ulHarq->GetNumProcesses())
+    // Per 3GPP TS 36.321 Sec. 5.4.2.2 and TR 36.763 Sec. 6.2.2, feedback-disabled Rel-17 NTN UL
+    // HARQ processes carry only new TBs (never retransmissions), so exclude them from active UL
+    // HARQ state updates and untoggled-NDI duplicate suppression.
+    const bool ulHarqFeedbackEnabled =
+        ctx.ulHarq && !ctx.ulHarq->IsProcessFeedbackDisabled(harqId) &&
+        harqId < ctx.ulHarq->GetNumProcesses();
+
+    auto matchesActiveUlHarq = [&ctx, harqId, ndi, ulHarqFeedbackEnabled]() {
+        if (!ulHarqFeedbackEnabled)
         {
             return false;
         }
@@ -902,8 +908,9 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (!success || !packet)
     {
-        const bool alreadyDecoded =
-            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false) : false;
+        const bool alreadyDecoded = ulHarqFeedbackEnabled
+                                        ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false)
+                                        : false;
         if (alreadyDecoded)
         {
             if (matchesActiveUlHarq())
@@ -925,8 +932,9 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (packet->GetSize() < NbIotMacHeader::GetMinSerializedSize())
     {
-        const bool alreadyDecoded =
-            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false) : false;
+        const bool alreadyDecoded = ulHarqFeedbackEnabled
+                                        ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, false)
+                                        : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
@@ -1025,8 +1033,9 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
     if (hdr.GetPduType() == NbIotMacPduType::BSR)
     {
         // Standalone Short BSR MAC CE answering a scheduled DCI_N0 UL grant
-        const bool alreadyDecoded =
-            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true) : false;
+        const bool alreadyDecoded = ulHarqFeedbackEnabled
+                                        ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true)
+                                        : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
@@ -1047,8 +1056,9 @@ NbIotEnbMac::HandleNpuschF1Rx(uint16_t rnti,
 
     if (hdr.GetPduType() == NbIotMacPduType::DATA_SEGMENT)
     {
-        const bool alreadyDecoded =
-            ctx.ulHarq ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true) : false;
+        const bool alreadyDecoded = ulHarqFeedbackEnabled
+                                        ? ctx.ulHarq->RecordRxMacOutcome(harqId, ndi, true)
+                                        : false;
         if (matchesActiveUlHarq())
         {
             reconcileUlGrant();
@@ -1121,7 +1131,8 @@ double
 NbIotEnbMac::GetUlHarqPriorSinr(uint16_t rnti, uint8_t harqId, bool ndi)
 {
     auto it = m_ueContexts.find(rnti);
-    if (it == m_ueContexts.end() || !it->second.ulHarq)
+    if (it == m_ueContexts.end() || !it->second.ulHarq ||
+        it->second.ulHarq->IsProcessFeedbackDisabled(harqId))
     {
         return 0.0;
     }
@@ -1136,7 +1147,8 @@ NbIotEnbMac::UpdateUlHarqSinr(uint16_t rnti,
                               bool success)
 {
     auto it = m_ueContexts.find(rnti);
-    if (it == m_ueContexts.end() || !it->second.ulHarq)
+    if (it == m_ueContexts.end() || !it->second.ulHarq ||
+        it->second.ulHarq->IsProcessFeedbackDisabled(harqId))
     {
         return;
     }
