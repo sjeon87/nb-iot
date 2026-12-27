@@ -4717,6 +4717,1650 @@ class NbIotFeedbackDisabledUlHarqExclusionTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify 3GPP TS 36.321 Sec. 5.3.1 and TS 36.213 Sec. 16.4.2 DL HARQ ACK timeout timing
+ * after post-reservation slot deferral (UE HD-FDD UL TX windows and booked PHY broadcast slots).
+ *
+ * Covers both DL new-TX and DL retransmission paths in NbIotEnbMac::RunScheduler across:
+ * - Default CE2 (1,536 ms 3.75 kHz single-tone UL burst vs 408 ms pre-deferral timeout)
+ * - Pure DL multi-segment CE2 (Seg 0 NPUSCH Format 2 ACK window deferring Seg 1)
+ * - Default CE1 with two stacked queued UL bursts (512 ms UL vs ~188-236 ms timeout)
+ * - MaxHarqRetx=0 premature drop, zombie NPDCCH/NPDSCH bursts, and false ACK of a subsequent TB
+ * - DL retransmission deferred by UE HD-FDD UL TX window (MaxHarqRetx=1 and MaxHarqRetx=3)
+ * - DL new-TX and retx deferred by booked PHY broadcast slots (FindNextFreeDlTime / SIB31-NB)
+ * - Rel-17 NTN LEO/GEO CE1 and CE2 deferred by UL TX bursts
+ * - Post-reservation timeout liveness on genuine DL NPDCCH DTX loss
+ */
+class NbIotDlHarqPostReservationAckTimeoutTestCase : public TestCase
+{
+  public:
+    NbIotDlHarqPostReservationAckTimeoutTestCase()
+        : TestCase("NB-IoT DL HARQ ACK timeout computed from post-reservation txStart")
+    {
+    }
+
+  private:
+    /**
+     * @brief Observer for unicast DL-SCH NPDCCH/NPDSCH, UL DCI_N0 grants, and optional surgical
+     * jamming of a target unicast DL NPDCCH or NPDSCH burst.
+     */
+    struct DlAirAndJamObserver
+    {
+        Ptr<MatrixPropagationLossModel> dlLoss{nullptr}; ///< DL loss model for optional jamming
+        double dlNormalDb{0.0};                          ///< Nominal 0% BLER DL loss (dB)
+        double dlJamDb{0.0};                             ///< Jamming DL loss (dB)
+        uint32_t jamNpdcchOrdinal{0};                    ///< 1-based unicast DL NPDCCH to jam (0=off)
+        uint32_t jamNpdschOrdinal{0};                    ///< 1-based unicast DL NPDSCH to jam (0=off)
+        bool jammedNpdcch{false};                        ///< True once target NPDCCH was jammed
+        bool jammedNpdsch{false};                        ///< True once target NPDSCH was jammed
+        std::vector<Time> dciN0Times;                    ///< Chronological DCI_N0 TX timestamps
+        std::vector<Time> unicastDlNpdcchTimes;          ///< Chronological unicast DL NPDCCH times
+        std::vector<Time> unicastDlNpdschTimes;          ///< Chronological unicast DL NPDSCH times
+        std::vector<NbIotDci> unicastDlDcis;             ///< Chronological unicast DL-SCH DCIs
+
+        /// Optional hook invoked on every DCI_N0 transmission (1-based count, txTime).
+        std::function<void(size_t, Time)> onDciN0;
+        /// Optional hook invoked on every unicast DL-SCH NPDCCH TX (1-based count, txTime, dci).
+        std::function<void(size_t, Time, const NbIotDci&)> onUnicastDlNpdcch;
+
+        /**
+         * @brief Observe downlink SpectrumChannel transmissions.
+         *
+         * @param params Transmitted spectrum signal parameters.
+         */
+        void OnDlTx(Ptr<SpectrumSignalParameters> params)
+        {
+            auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+            if (!nb)
+            {
+                return;
+            }
+            const Time now = Simulator::Now();
+
+            if (nb->channelType == NbIotChannelType::NPDCCH &&
+                nb->dci.format == NbIotDciFormat::DCI_N0 && nb->dci.rnti != 0)
+            {
+                dciN0Times.push_back(now);
+                if (onDciN0)
+                {
+                    onDciN0(dciN0Times.size(), now);
+                }
+                return;
+            }
+
+            const bool isUnicastDlData = (nb->dci.format == NbIotDciFormat::DCI_N1) &&
+                                         !nb->dci.isRar && !nb->dci.isMsg4 && (nb->rnti != 0) &&
+                                         (nb->rnti != NB_IOT_SI_RNTI);
+            if (!isUnicastDlData)
+            {
+                return;
+            }
+
+            if (nb->channelType == NbIotChannelType::NPDCCH)
+            {
+                unicastDlNpdcchTimes.push_back(now);
+                unicastDlDcis.push_back(nb->dci);
+                if (onUnicastDlNpdcch)
+                {
+                    onUnicastDlNpdcch(unicastDlNpdcchTimes.size(), now, nb->dci);
+                }
+                if (jamNpdcchOrdinal > 0 && unicastDlNpdcchTimes.size() == jamNpdcchOrdinal &&
+                    dlLoss)
+                {
+                    jammedNpdcch = true;
+                    dlLoss->SetDefaultLoss(dlJamDb);
+                    Ptr<MatrixPropagationLossModel> lossPtr = dlLoss;
+                    const double restoreDb = dlNormalDb;
+                    Simulator::Schedule(nb->duration,
+                                        [lossPtr, restoreDb]() {
+                                            lossPtr->SetDefaultLoss(restoreDb);
+                                        });
+                }
+            }
+            else if (nb->channelType == NbIotChannelType::NPDSCH)
+            {
+                unicastDlNpdschTimes.push_back(now);
+                if (jamNpdschOrdinal > 0 && unicastDlNpdschTimes.size() == jamNpdschOrdinal &&
+                    dlLoss)
+                {
+                    jammedNpdsch = true;
+                    dlLoss->SetDefaultLoss(dlJamDb);
+                    Ptr<MatrixPropagationLossModel> lossPtr = dlLoss;
+                    const double restoreDb = dlNormalDb;
+                    Simulator::Schedule(nb->duration,
+                                        [lossPtr, restoreDb]() {
+                                            lossPtr->SetDefaultLoss(restoreDb);
+                                        });
+                }
+            }
+        }
+    };
+
+    /**
+     * @brief Observer for UL channel Msg3, NPUSCH Format 1 data, and NPUSCH Format 2 HARQ-ACK.
+     */
+    struct UlAirObserver
+    {
+        std::vector<Time> msg3StartTimes;           ///< Msg3 NPUSCH_F1 TX start timestamps
+        std::vector<Time> ulDataStartTimes;         ///< UL data NPUSCH_F1 TX start timestamps
+        std::vector<Time> ulDataEndTimes;           ///< UL data NPUSCH_F1 TX end timestamps
+        std::vector<HarqFeedbackRecord> feedbacks;  ///< Chronological NPUSCH_F2 feedbacks
+        std::vector<Time> feedbackEndTimes;         ///< End timestamps of NPUSCH_F2 feedbacks
+
+        /// Optional hook invoked when Msg3 NPUSCH_F1 begins transmission.
+        std::function<void(size_t, Time)> onMsg3Start;
+        /// Optional hook invoked when NPUSCH_F2 HARQ-ACK/NACK begins transmission.
+        std::function<void(size_t, Time, Time, bool)> onFeedbackStart;
+
+        /**
+         * @brief Observe uplink SpectrumChannel transmissions.
+         *
+         * @param params Transmitted spectrum signal parameters.
+         */
+        void OnUlTx(Ptr<SpectrumSignalParameters> params)
+        {
+            auto nb = DynamicCast<NbIotSpectrumSignalParameters>(params);
+            if (!nb)
+            {
+                return;
+            }
+            const Time now = Simulator::Now();
+            if (nb->channelType == NbIotChannelType::NPUSCH_F1)
+            {
+                if (nb->dci.isMsg3)
+                {
+                    msg3StartTimes.push_back(now);
+                    if (onMsg3Start)
+                    {
+                        onMsg3Start(msg3StartTimes.size(), now);
+                    }
+                }
+                else
+                {
+                    ulDataStartTimes.push_back(now);
+                    ulDataEndTimes.push_back(now + nb->duration);
+                }
+            }
+            else if (nb->channelType == NbIotChannelType::NPUSCH_F2)
+            {
+                feedbacks.push_back({now, nb->rnti, nb->harqProcessId, nb->harqAck});
+                feedbackEndTimes.push_back(now + nb->duration);
+                if (onFeedbackStart)
+                {
+                    onFeedbackStart(feedbacks.size(), now, now + nb->duration, nb->harqAck);
+                }
+            }
+        }
+    };
+
+    /**
+     * @brief Reusable single-UE Terrestrial NB-IoT MAC+PHY test rig with deterministic 0% BLER
+     * channel and optional DL jamming support.
+     */
+    struct TerrestrialRig
+    {
+        Ptr<Node> enbNode;                     ///< eNB node
+        Ptr<Node> ueNode;                      ///< UE node
+        Ptr<MultiModelSpectrumChannel> dlChan; ///< Downlink spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulChan; ///< Uplink spectrum channel
+        Ptr<MatrixPropagationLossModel> dlLoss;///< Downlink propagation loss model
+        Ptr<MatrixPropagationLossModel> ulLoss;///< Uplink propagation loss model
+        Ptr<NbIotEnbPhy> enbPhy;               ///< eNB PHY
+        Ptr<NbIotEnbMac> enbMac;               ///< eNB MAC
+        Ptr<NbIotUePhy> uePhy;                 ///< UE PHY
+        Ptr<NbIotUeRrc> ueRrc;                 ///< UE RRC
+        Ptr<NbIotUeMac> ueMac;                 ///< UE MAC
+        double dlNormalLossDb{0.0};            ///< Nominal 0% BLER DL loss (dB)
+        double dlJamLossDb{0.0};               ///< Jamming DL loss (dB, -45 dB single-rep SNR)
+    };
+
+    /**
+     * @brief Construct and wire a Terrestrial eNB+UE MAC/PHY rig tracked by a cleanup guard.
+     *
+     * @param ueImsi UE IMSI.
+     * @param ceLevel Forced UE CE level.
+     * @param numHarqProcesses Number of HARQ processes per UE.
+     * @param maxHarqRetx Maximum HARQ retransmissions.
+     * @param seedBase Base RNG stream seed.
+     * @param dlRx DL SDU observer (must outlive cleanup guard).
+     * @param ulRx UL SDU observer (must outlive cleanup guard).
+     * @param dlObs DL channel observer (must outlive cleanup guard).
+     * @param ulObs UL channel observer (must outlive cleanup guard).
+     * @param cleanup RAII cleanup guard that disposes objects before observers exit scope.
+     * @return Populated TerrestrialRig.
+     */
+    static TerrestrialRig BuildTerrestrialRig(uint64_t ueImsi,
+                                              NbIotCoverageLevel ceLevel,
+                                              uint8_t numHarqProcesses,
+                                              uint8_t maxHarqRetx,
+                                              int64_t seedBase,
+                                              DlSduRxObserver& dlRx,
+                                              UlSduRxObserver& ulRx,
+                                              DlAirAndJamObserver& dlObs,
+                                              UlAirObserver& ulObs,
+                                              SimulatorCleanupGuard& cleanup)
+    {
+        TerrestrialRig rig;
+        constexpr double dlFreqHz = 925.0e6;
+        constexpr double ulFreqHz = 880.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        rig.dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        rig.dlJamLossDb = enbTxDbm - (dlNoiseDbm - 45.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        rig.enbNode = CreateObject<Node>();
+        rig.ueNode = CreateObject<Node>();
+        auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+        auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+        enbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+        ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+        rig.enbNode->AggregateObject(enbMob);
+        rig.ueNode->AggregateObject(ueMob);
+
+        rig.dlChan = CreateObject<MultiModelSpectrumChannel>();
+        rig.ulChan = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        rig.dlLoss = CreateObject<MatrixPropagationLossModel>();
+        rig.ulLoss = CreateObject<MatrixPropagationLossModel>();
+        rig.dlLoss->SetDefaultLoss(rig.dlNormalLossDb);
+        rig.ulLoss->SetDefaultLoss(ulNormalLossDb);
+        rig.dlChan->SetPropagationDelayModel(delayModel);
+        rig.dlChan->AddPropagationLossModel(rig.dlLoss);
+        rig.ulChan->SetPropagationDelayModel(delayModel);
+        rig.ulChan->AddPropagationLossModel(rig.ulLoss);
+
+        rig.enbPhy = CreateObject<NbIotEnbPhy>();
+        rig.enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        rig.enbPhy->SetCellId(1);
+        rig.enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        rig.enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        rig.enbPhy->SetTxPowerDbm(enbTxDbm);
+        rig.enbPhy->SetNoiseFigureDb(enbNfDb);
+        rig.enbPhy->SetMobility(enbMob);
+        rig.enbPhy->SetTxChannel(rig.dlChan);
+        rig.enbPhy->SetChannel(rig.ulChan);
+        rig.enbPhy->GetErrorModel()->AssignStreams(seedBase);
+
+        rig.enbMac = CreateObject<NbIotEnbMac>();
+        rig.enbMac->SetNumHarqProcesses(numHarqProcesses);
+        rig.enbMac->SetMaxHarqRetx(maxHarqRetx);
+        rig.enbMac->SetPhy(rig.enbPhy);
+        rig.enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxObserver::HandleUlSdu, &ulRx));
+
+        rig.uePhy = CreateObject<NbIotUePhy>();
+        rig.uePhy->SetCellId(1);
+        rig.uePhy->SetImsi(ueImsi);
+        rig.uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        rig.uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        rig.uePhy->SetTxPowerDbm(ueTxDbm);
+        rig.uePhy->SetNoiseFigureDb(ueNfDb);
+        rig.uePhy->SetMobility(ueMob);
+        rig.uePhy->SetChannel(rig.dlChan);
+        rig.uePhy->SetTxChannel(rig.ulChan);
+        rig.uePhy->GetErrorModel()->AssignStreams(seedBase + 1);
+
+        rig.ueRrc = CreateObject<NbIotUeRrc>();
+        rig.ueRrc->SetPhy(rig.uePhy);
+
+        rig.ueMac = CreateObject<NbIotUeMac>();
+        rig.ueMac->SetImsi(ueImsi);
+        rig.ueMac->SetForcedCeLevel(ceLevel);
+        rig.ueMac->SetPhy(rig.uePhy);
+        rig.ueMac->SetRrc(rig.ueRrc);
+        rig.ueMac->AssignStreams(seedBase + 2);
+        rig.ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        cleanup.Track(rig.enbMac);
+        cleanup.Track(rig.enbPhy);
+        cleanup.Track(rig.ueMac);
+        cleanup.Track(rig.ueRrc);
+        cleanup.Track(rig.uePhy);
+        cleanup.Track(rig.dlChan);
+        cleanup.Track(rig.ulChan);
+
+        dlObs.dlLoss = rig.dlLoss;
+        dlObs.dlNormalDb = rig.dlNormalLossDb;
+        dlObs.dlJamDb = rig.dlJamLossDb;
+
+        rig.dlChan->TraceConnectWithoutContext("TxSigParams",
+                                               MakeCallback(&DlAirAndJamObserver::OnDlTx, &dlObs));
+        rig.ulChan->TraceConnectWithoutContext("TxSigParams",
+                                               MakeCallback(&UlAirObserver::OnUlTx, &ulObs));
+        return rig;
+    }
+
+    /**
+     * @brief Verify default CE2 DL new-TX deferred by a 1,536 ms UL burst does not fire a
+     * premature ACK timeout (~408 ms) under default MaxHarqRetx=3 on a 0% BLER channel.
+     */
+    void VerifyCe2DlNewTxDeferredByUlBurstNoPrematureTimeout()
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint32_t ulPayloadBytes = 12;
+        constexpr uint32_t dlPayloadBytes = 16;
+
+        TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                 NbIotCoverageLevel::CE2,
+                                                 2,
+                                                 3,
+                                                 960,
+                                                 dlRx,
+                                                 ulRx,
+                                                 dlObs,
+                                                 ulObs,
+                                                 cleanup);
+
+        bool dlQueued = false;
+        Time dlEnqueueTime = Seconds(0);
+        bool sampledBeforeAirTx = false;
+        NbIotHarqStats statsBeforeAirTx{};
+
+        // Once the UE's CE2 UL grant DCI_N0 begins (booking a 1,536 ms UL burst in
+        // ueUlTxWindows), enqueue a 16-byte DL SDU 25 ms later after m_dlBusyUntil has elapsed.
+        dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+            if (count != 1u || dlQueued)
+            {
+                return;
+            }
+            dlQueued = true;
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                dlEnqueueTime = Simulator::Now();
+                rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(dlPayloadBytes));
+            });
+            // Sample >1 s after DL enqueue (well past the 408 ms pre-deferral timeout), still
+            // before the deferred SendNpdcch starts after the 1,536 ms UL burst finishes.
+            Simulator::Schedule(MilliSeconds(1500), [&]() {
+                sampledBeforeAirTx = true;
+                statsBeforeAirTx = rig.enbMac->GetAggregateDlHarqStats();
+            });
+        };
+
+        rig.uePhy->StartOperation();
+        rig.enbPhy->StartOperation();
+
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            rig.ueMac,
+                            Create<Packet>(ulPayloadBytes));
+
+        Simulator::Stop(Seconds(8.0));
+        Simulator::Run();
+        dlObs.onDciN0 = nullptr;
+
+        const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(rig.ueMac->IsConnected(),
+                              true,
+                              "CE2 UE must complete initial RA and stay connected");
+        NS_TEST_ASSERT_MSG_EQ(dlQueued,
+                              true,
+                              "CE2 eNB must schedule DCI_N0 UL grant triggering DL enqueue");
+        NS_TEST_ASSERT_MSG_EQ(sampledBeforeAirTx,
+                              true,
+                              "Pre-TX HARQ snapshot must execute before deferred DL transmission");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ulObs.ulDataEndTimes.size(),
+                                    1u,
+                                    "CE2 UE must transmit 1,536 ms NPUSCH_F1 UL burst");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                    1u,
+                                    "eNB must transmit deferred CE2 unicast DL NPDCCH");
+
+        if (!dlObs.unicastDlNpdcchTimes.empty() && !ulObs.ulDataEndTimes.empty())
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[0],
+                ulObs.ulDataEndTimes[0],
+                "Deferred CE2 DL NPDCCH must start after the 1,536 ms UL burst ends");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[0] - dlEnqueueTime,
+                MilliSeconds(1500),
+                "CE2 DL transmission must be deferred by >= 1,500 ms past the 1,536 ms UL burst");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.newTxCount,
+                              1u,
+                              "Exactly 1 DL TB must be queued before air TX");
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeAirTx.nackCount,
+            0u,
+            "OnAckTimeout must NOT fire before deferred CE2 DL SendNpdcch transmits on the air");
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeAirTx.retxCount,
+            0u,
+            "No spurious DL HARQ retx may be scheduled before deferred CE2 DL transmits");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.droppedCount,
+                              0u,
+                              "Deferred CE2 DL TB must not be dropped before air TX");
+
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxPackets, 1u, "CE2 UL SDU must be delivered intact");
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxBytes, ulPayloadBytes, "CE2 UL SDU byte count must match");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 1u, "CE2 DL SDU must be delivered exactly once");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, dlPayloadBytes, "CE2 DL SDU byte count must match");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                              1u,
+                              "0% BLER CE2 DL transfer must transmit exactly 1 unicast NPDCCH");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              1u,
+                              "0% BLER CE2 DL transfer must transmit exactly 1 unicast NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              1u,
+                              "0% BLER CE2 DL transfer must trigger exactly 1 NPUSCH_F2 ACK");
+        if (!ulObs.feedbacks.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[0].ack,
+                                  true,
+                                  "UE NPUSCH_F2 feedback for CE2 DL TB must be ACK");
+        }
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 1u, "CE2 DL newTxCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 1u, "CE2 DL ackCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount,
+                              0u,
+                              "0% BLER deferred CE2 DL TB must record 0 spurious NACKs");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount,
+                              0u,
+                              "0% BLER deferred CE2 DL TB must record 0 spurious retransmissions");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "CE2 DL droppedCount must be 0");
+    }
+
+    /**
+     * @brief Verify pure-DL multi-segment transfer in CE2 (no concurrent UL data) does not suffer
+     * a premature ACK timeout on Segment 1 when Segment 0's predicted 128 ms NPUSCH Format 2 ACK
+     * window defers Segment 1 by ~145 ms past m_dlBusyUntil (> 120 ms margin).
+     */
+    void VerifyCe2PureDlMultiSegmentAckWindowDeferralNoPrematureTimeout()
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint32_t dlPayloadBytes = 32; // Splits into 2 CE2 DL segments (18 B + 14 B)
+
+        TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                 NbIotCoverageLevel::CE2,
+                                                 2,
+                                                 3,
+                                                 963,
+                                                 dlRx,
+                                                 ulRx,
+                                                 dlObs,
+                                                 ulObs,
+                                                 cleanup);
+
+        rig.uePhy->StartOperation();
+        rig.enbPhy->StartOperation();
+
+        // Connect UE via an initial 12-byte UL SDU, then wait until UL finishes completely (~3.8 s)
+        // before sending a pure-DL 2-segment 32-byte SDU at t = 4.5 s.
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            rig.ueMac,
+                            Create<Packet>(12));
+        Simulator::Schedule(MilliSeconds(4500),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            rig.enbMac,
+                            ueImsi,
+                            Create<Packet>(dlPayloadBytes));
+
+        Simulator::Stop(Seconds(8.0));
+        Simulator::Run();
+
+        const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(ulRx.rxPackets, 1u, "Initial CE2 UL SDU must finish before DL test");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets,
+                              1u,
+                              "Pure-DL 2-segment CE2 SDU must reassemble cleanly");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, dlPayloadBytes, "Reassembled DL bytes must equal 32");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              2u,
+                              "2-segment CE2 DL SDU on 0% BLER channel must transmit 2 NPDSCHs");
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              2u,
+                              "2-segment CE2 DL SDU must generate exactly 2 NPUSCH_F2 ACKs");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 2u, "Pure-DL 2-segment newTxCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 2u, "Pure-DL 2-segment ackCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlStats.nackCount,
+            0u,
+            "Segment 1 deferred past Segment 0 NPUSCH_F2 ACK window must record 0 spurious NACKs");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlStats.retxCount,
+            0u,
+            "Segment 1 deferred past Segment 0 NPUSCH_F2 ACK window must record 0 spurious retxs");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "Pure-DL 2-segment droppedCount must be 0");
+    }
+
+    /**
+     * @brief Verify default CE1 with two stacked queued UL bursts (2 * 256 ms = 512 ms UL vs
+     * ~188-236 ms pre-deferral timeout) does not suffer premature DL ACK timeout under either
+     * default MaxHarqRetx=3 or MaxHarqRetx=0.
+     *
+     * @param maxHarqRetx Maximum HARQ retransmissions configured at eNB MAC.
+     */
+    void RunCe1StackedUlBurstsScenario(uint8_t maxHarqRetx)
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint32_t ulPayloadBytes = 40; // Splits into 2 CE1 UL segments (2 * 256 ms)
+        constexpr uint32_t dlPayloadBytes = 20; // Fits in 1 CE1 DL TB (256 bits = 32 B)
+
+        TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                 NbIotCoverageLevel::CE1,
+                                                 2,
+                                                 maxHarqRetx,
+                                                 966 + 4 * maxHarqRetx,
+                                                 dlRx,
+                                                 ulRx,
+                                                 dlObs,
+                                                 ulObs,
+                                                 cleanup);
+
+        bool dlQueued = false;
+        Time dlEnqueueTime = Seconds(0);
+        bool sampledBeforeAirTx = false;
+        NbIotHarqStats statsBeforeAirTx{};
+
+        // In CE1 with NumHarqProcesses=2 and a 40 B UL SDU, eNB issues two back-to-back DCI_N0
+        // grants 5 ms apart, stacking two 256 ms UL bursts (~512 ms total) in ueUlTxWindows.
+        dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+            if (count != 2u || dlQueued)
+            {
+                return;
+            }
+            dlQueued = true;
+            Simulator::Schedule(MilliSeconds(8), [&]() {
+                dlEnqueueTime = Simulator::Now();
+                rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(dlPayloadBytes));
+            });
+            // Sample 320 ms after 2nd DCI_N0 (past the ~188-236 ms pre-deferral timeout, still
+            // before the deferred DL TB transmits at ~530 ms).
+            Simulator::Schedule(MilliSeconds(320), [&]() {
+                sampledBeforeAirTx = true;
+                statsBeforeAirTx = rig.enbMac->GetAggregateDlHarqStats();
+            });
+        };
+
+        rig.uePhy->StartOperation();
+        rig.enbPhy->StartOperation();
+
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            rig.ueMac,
+                            Create<Packet>(ulPayloadBytes));
+
+        Simulator::Stop(Seconds(4.0));
+        Simulator::Run();
+        dlObs.onDciN0 = nullptr;
+
+        const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(dlQueued,
+                              true,
+                              "CE1 eNB must issue 2 stacked DCI_N0 grants for 40 B UL SDU");
+        NS_TEST_ASSERT_MSG_EQ(sampledBeforeAirTx,
+                              true,
+                              "CE1 pre-TX snapshot must execute before deferred DL TX");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                    1u,
+                                    "CE1 eNB must transmit deferred unicast DL NPDCCH");
+        if (!dlObs.unicastDlNpdcchTimes.empty())
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[0] - dlEnqueueTime,
+                MilliSeconds(480),
+                "CE1 DL TB must be deferred >= 480 ms past both stacked 256 ms UL bursts");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.nackCount,
+                              0u,
+                              "CE1 OnAckTimeout must not fire before deferred DL transmits");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.retxCount,
+                              0u,
+                              "CE1 must not schedule spurious retx before deferred DL transmits");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.droppedCount,
+                              0u,
+                              "CE1 must not drop deferred DL TB before it transmits");
+
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxPackets, 1u, "CE1 2-segment UL SDU must deliver intact");
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxBytes, ulPayloadBytes, "CE1 UL bytes must equal 40");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 1u, "CE1 DL SDU must deliver once");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, dlPayloadBytes, "CE1 DL bytes must equal 20");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              1u,
+                              "CE1 0% BLER deferred DL TB must transmit exactly 1 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              1u,
+                              "CE1 0% BLER deferred DL TB must trigger exactly 1 NPUSCH_F2 ACK");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 1u, "CE1 DL newTxCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 1u, "CE1 DL ackCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 0u, "CE1 DL nackCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 0u, "CE1 DL retxCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "CE1 DL droppedCount must be 0");
+    }
+
+    /**
+     * @brief Verify MaxHarqRetx=0 under CE2 UL deferral neither prematurely drops TB A nor frees
+     * HARQ 0 before TB A transmits, preventing zombie NPDCCH/NPDSCH bursts whose NPUSCH Format 2
+     * HARQ-ACK (carrying harqId without NDI) would falsely ACK a subsequent TB B on HARQ 0.
+     */
+    void VerifyCe2MaxRetx0NoPrematureDropOrZombieFalseAck()
+    {
+        // Part A: Single CE2 DL SDU under MaxHarqRetx=0 on 0% BLER channel must not drop.
+        {
+            DlSduRxObserver dlRx;
+            UlSduRxObserver ulRx;
+            DlAirAndJamObserver dlObs;
+            UlAirObserver ulObs;
+            SimulatorCleanupGuard cleanup;
+
+            constexpr uint64_t ueImsi = 1;
+            TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                     NbIotCoverageLevel::CE2,
+                                                     1,
+                                                     0,
+                                                     978,
+                                                     dlRx,
+                                                     ulRx,
+                                                     dlObs,
+                                                     ulObs,
+                                                     cleanup);
+
+            bool dlQueued = false;
+            dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+                if (count != 1u || dlQueued)
+                {
+                    return;
+                }
+                dlQueued = true;
+                Simulator::Schedule(MilliSeconds(25), [&]() {
+                    rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(16));
+                });
+            };
+
+            rig.uePhy->StartOperation();
+            rig.enbPhy->StartOperation();
+
+            Simulator::Schedule(MilliSeconds(50),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                rig.ueMac,
+                                Create<Packet>(12));
+
+            Simulator::Stop(Seconds(8.0));
+            Simulator::Run();
+            dlObs.onDciN0 = nullptr;
+
+            const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+            NS_TEST_ASSERT_MSG_EQ(dlQueued, true, "Part A CE2 UL grant must fire");
+            NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 1u, "Part A MaxHarqRetx=0 DL SDU must deliver");
+            NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 1u, "Part A newTxCount must be 1");
+            NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount,
+                                  1u,
+                                  "Part A MaxHarqRetx=0 deferred DL TB must be cleanly ACKed");
+            NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount,
+                                  0u,
+                                  "Part A MaxHarqRetx=0 deferred DL TB must not time out");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlStats.droppedCount,
+                0u,
+                "Part A MaxHarqRetx=0 deferred DL TB must not be dropped before air TX");
+        }
+
+        // Part B: 3 DL SDUs (TB A clean, TB B jammed NPDSCH -> genuine NACK, TB C clean) with
+        // NumHarqProcesses=1 and MaxHarqRetx=0. Proves TB A does not drop early, HARQ 0 is not
+        // reused for TB B prior to TB A's ACK, TB A's NPUSCH_F2 ACK cannot falsely ACK TB B and
+        // allocate TB C early, and TB B's NACK drops TB B rather than falsely dropping TB C.
+        {
+            DlSduRxObserver dlRx;
+            UlSduRxObserver ulRx;
+            DlAirAndJamObserver dlObs;
+            UlAirObserver ulObs;
+            SimulatorCleanupGuard cleanup;
+
+            constexpr uint64_t ueImsi = 1;
+            TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                     NbIotCoverageLevel::CE2,
+                                                     1,
+                                                     0,
+                                                     981,
+                                                     dlRx,
+                                                     ulRx,
+                                                     dlObs,
+                                                     ulObs,
+                                                     cleanup);
+
+            // Jam ONLY TB B's unicast DL-SCH NPDSCH (2nd unicast DL-SCH NPDSCH on the air, leaving
+            // TB B's NPDCCH clean so UE tracks TB B's toggled NDI and sends an NPUSCH_F2 NACK).
+            dlObs.jamNpdschOrdinal = 2;
+
+            bool dlQueued = false;
+            bool sampledBeforeTbA = false;
+            bool sampledAtTbBStart = false;
+            bool sampledDuringTbB = false;
+            NbIotHarqStats statsBeforeTbA{};
+            NbIotHarqStats statsAtTbBStart{};
+            NbIotHarqStats statsDuringTbB{};
+
+            dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+                if (count != 1u || dlQueued)
+                {
+                    return;
+                }
+                dlQueued = true;
+                Simulator::Schedule(MilliSeconds(25), [&]() {
+                    rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(14)); // TB A (clean)
+                    rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(15)); // TB B (jammed NPDSCH)
+                    rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(16)); // TB C (clean)
+                });
+                Simulator::Schedule(MilliSeconds(1500), [&]() {
+                    sampledBeforeTbA = true;
+                    statsBeforeTbA = rig.enbMac->GetAggregateDlHarqStats();
+                });
+            };
+
+            dlObs.onUnicastDlNpdcch = [&](size_t count, Time /* txTime */, const NbIotDci& /* d */) {
+                if (count == 2u)
+                {
+                    sampledAtTbBStart = true;
+                    statsAtTbBStart = rig.enbMac->GetAggregateDlHarqStats();
+                    Simulator::Schedule(MilliSeconds(50), [&]() {
+                        sampledDuringTbB = true;
+                        statsDuringTbB = rig.enbMac->GetAggregateDlHarqStats();
+                    });
+                }
+            };
+
+            rig.uePhy->StartOperation();
+            rig.enbPhy->StartOperation();
+
+            Simulator::Schedule(MilliSeconds(50),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                rig.ueMac,
+                                Create<Packet>(12));
+
+            Simulator::Stop(Seconds(8.0));
+            Simulator::Run();
+            dlObs.onDciN0 = nullptr;
+            dlObs.onUnicastDlNpdcch = nullptr;
+
+            const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+            NS_TEST_ASSERT_MSG_EQ(dlQueued, true, "Part B CE2 UL grant must fire");
+            NS_TEST_ASSERT_MSG_EQ(sampledBeforeTbA,
+                                  true,
+                                  "Part B pre-TB-A snapshot must execute");
+            NS_TEST_ASSERT_MSG_EQ(dlObs.jammedNpdsch,
+                                  true,
+                                  "Part B jammer must intercept TB B unicast DL NPDSCH");
+            NS_TEST_ASSERT_MSG_EQ(sampledAtTbBStart,
+                                  true,
+                                  "Part B snapshot at TB B NPDCCH start must execute");
+            NS_TEST_ASSERT_MSG_EQ(sampledDuringTbB,
+                                  true,
+                                  "Part B snapshot during TB B flight must execute");
+            NS_TEST_ASSERT_MSG_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                  3u,
+                                  "Part B must transmit exactly 3 unicast DL NPDCCHs (A, B, C)");
+            NS_TEST_ASSERT_MSG_EQ(ulObs.feedbacks.size(),
+                                  3u,
+                                  "UE must send 3 NPUSCH_F2 feedbacks (TB A ACK, TB B NACK, TB C "
+                                  "ACK)");
+
+            // Snapshot 1: Before TB A even starts transmitting, HARQ 0 must still hold TB A.
+            NS_TEST_EXPECT_MSG_EQ(
+                statsBeforeTbA.newTxCount,
+                1u,
+                "HARQ 0 must not be freed early to allocate TB B before TB A transmits");
+            NS_TEST_EXPECT_MSG_EQ(statsBeforeTbA.droppedCount,
+                                  0u,
+                                  "TB A must not be prematurely dropped before air TX");
+            NS_TEST_EXPECT_MSG_EQ(statsBeforeTbA.nackCount,
+                                  0u,
+                                  "TB A must not prematurely time out before air TX");
+
+            // Snapshot 2: When TB B begins on air, TB A must be ACKed and TB C must not be
+            // allocated yet (no zombie TB A ACK falsely ACKing TB B before TB B transmits).
+            NS_TEST_EXPECT_MSG_EQ(
+                statsAtTbBStart.newTxCount,
+                2u,
+                "TB C must not already be allocated when TB B starts transmitting on air");
+            NS_TEST_EXPECT_MSG_EQ(statsAtTbBStart.ackCount,
+                                  1u,
+                                  "Only TB A must be ACKed when TB B starts transmitting");
+            NS_TEST_EXPECT_MSG_EQ(statsAtTbBStart.droppedCount,
+                                  0u,
+                                  "Zero drops must have occurred before TB B fails");
+            NS_TEST_EXPECT_MSG_EQ(statsAtTbBStart.nackCount,
+                                  0u,
+                                  "Zero NACKs must have occurred before TB B fails");
+
+            // Snapshot 3: 50 ms into TB B, HARQ 0 must remain busy holding TB B (not freed by
+            // a zombie ACK from TB A).
+            NS_TEST_EXPECT_MSG_EQ(
+                statsDuringTbB.newTxCount,
+                2u,
+                "HARQ 0 must remain busy with TB B until TB B's own NACK arrives");
+            NS_TEST_EXPECT_MSG_EQ(statsDuringTbB.droppedCount,
+                                  0u,
+                                  "TB B must not drop before its NPDSCH fails");
+
+            // Timing & feedback invariants: TB B starts strictly after TB A's ACK finishes, and
+            // TB C starts strictly after TB B's NACK finishes.
+            if (dlObs.unicastDlNpdcchTimes.size() >= 3u && ulObs.feedbackEndTimes.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dlObs.unicastDlNpdcchTimes[1],
+                    ulObs.feedbackEndTimes[0],
+                    "TB B must transmit only after TB A's NPUSCH_F2 HARQ-ACK completes");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dlObs.unicastDlNpdcchTimes[2],
+                    ulObs.feedbackEndTimes[1],
+                    "TB C must transmit only after TB B's NPUSCH_F2 HARQ-NACK completes");
+            }
+            if (ulObs.feedbacks.size() >= 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[0].ack, true, "TB A feedback must be ACK");
+                NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[1].ack, false, "TB B feedback must be NACK");
+                NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[2].ack, true, "TB C feedback must be ACK");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets,
+                                  2u,
+                                  "UE must deliver TB A and TB C (and not jammed TB B)");
+            if (dlRx.sizes.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[0], 14u, "First delivered SDU must be TB A (14 B)");
+                NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[1],
+                                      16u,
+                                      "Second delivered SDU must be TB C (16 B)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 3u, "Final newTxCount must be 3");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlStats.ackCount,
+                2u,
+                "Final ackCount must be 2 (TB A and TB C; TB B NACK must not drop TB C)");
+            NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 1u, "Final nackCount must be 1 (jammed TB B)");
+            NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount,
+                                  1u,
+                                  "Final droppedCount must be 1 (jammed TB B only)");
+        }
+    }
+
+    /**
+     * @brief Verify NbIotEnbMac::RunScheduler DL retransmission path (RecordRetx) computes
+     * ackTimeout from post-reservation txStart when a CE2 UL burst defers DL Retx #1.
+     *
+     * @param maxHarqRetx Maximum HARQ retransmissions (tested for 1 and 3).
+     */
+    void RunDlRetxDeferredByUlBurstScenario(uint8_t maxHarqRetx)
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint32_t ulPayloadBytes = 12;
+        constexpr uint32_t dlPayloadBytes = 16;
+
+        TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                 NbIotCoverageLevel::CE2,
+                                                 2,
+                                                 maxHarqRetx,
+                                                 984 + 4 * maxHarqRetx,
+                                                 dlRx,
+                                                 ulRx,
+                                                 dlObs,
+                                                 ulObs,
+                                                 cleanup);
+
+        // Jam ONLY Attempt 1's unicast DL NPDSCH (leaving NPDCCH clean) so UE sends a genuine
+        // NPUSCH_F2 NACK, triggering NbIotEnbMac::RunScheduler's RecordRetx branch while the
+        // concurrent 1,536 ms CE2 UL burst is already reserved in ueUlTxWindows.
+        dlObs.jamNpdschOrdinal = 1;
+
+        bool queuedDuringMsg3 = false;
+        bool sampledBeforeRetxAirTx = false;
+        NbIotHarqStats statsBeforeRetxAirTx{};
+
+        ulObs.onMsg3Start = [&](size_t count, Time /* txTime */) {
+            if (count != 1u || queuedDuringMsg3)
+            {
+                return;
+            }
+            queuedDuringMsg3 = true;
+            // Enqueue DL SDU while Msg3 is in flight: buffered in m_pendingDl and flushed on
+            // Msg3 arrival so RunScheduler schedules DL Attempt 1 and the 1,536 ms UL grant in
+            // the same tick (with UL burst queued right behind Attempt 1's NPUSCH_F2 window).
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(dlPayloadBytes));
+            });
+        };
+
+        ulObs.onFeedbackStart = [&](size_t count, Time /* start */, Time end, bool ack) {
+            if (count == 1u && !ack)
+            {
+                // Sample 800 ms after Attempt 1's NACK finishes (well past the buggy ~430 ms retx
+                // timeout, still before deferred DL Retx #1 starts at +1,570 ms).
+                const Time delayToSample = (end - Simulator::Now()) + MilliSeconds(800);
+                Simulator::Schedule(delayToSample, [&]() {
+                    sampledBeforeRetxAirTx = true;
+                    statsBeforeRetxAirTx = rig.enbMac->GetAggregateDlHarqStats();
+                });
+            }
+        };
+
+        rig.uePhy->StartOperation();
+        rig.enbPhy->StartOperation();
+
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            rig.ueMac,
+                            Create<Packet>(ulPayloadBytes));
+
+        Simulator::Stop(Seconds(8.0));
+        Simulator::Run();
+        ulObs.onMsg3Start = nullptr;
+        ulObs.onFeedbackStart = nullptr;
+
+        const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(queuedDuringMsg3, true, "Msg3 hook must enqueue DL SDU");
+        NS_TEST_ASSERT_MSG_EQ(dlObs.jammedNpdsch,
+                              true,
+                              "Jammer must corrupt Attempt 1 unicast DL NPDSCH");
+        NS_TEST_ASSERT_MSG_EQ(sampledBeforeRetxAirTx,
+                              true,
+                              "Pre-retx-TX snapshot must execute after Attempt 1 NACK");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                    2u,
+                                    "eNB must transmit Attempt 1 and deferred DL Retx #1");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(ulObs.feedbacks.size(),
+                                    2u,
+                                    "UE must send NACK for Attempt 1 and ACK for Retx #1");
+
+        if (ulObs.feedbacks.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[0].ack,
+                                  false,
+                                  "Attempt 1 jammed NPDSCH must produce genuine NPUSCH_F2 NACK");
+            NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks[1].ack,
+                                  true,
+                                  "Retx #1 clean NPDSCH must produce NPUSCH_F2 ACK");
+        }
+        if (dlObs.unicastDlNpdcchTimes.size() >= 2u && !ulObs.feedbackEndTimes.empty())
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[1] - ulObs.feedbackEndTimes[0],
+                MilliSeconds(1500),
+                "DL Retx #1 must be deferred >= 1,500 ms past the 1,536 ms UL burst");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeRetxAirTx.retxCount,
+                              1u,
+                              "Exactly 1 retx must be scheduled before deferred Retx #1 transmits");
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeRetxAirTx.nackCount,
+            1u,
+            "RecordRetx ackTimeout must NOT fire prematurely before deferred Retx #1 transmits");
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeRetxAirTx.droppedCount,
+            0u,
+            "Deferred DL Retx #1 must NOT be dropped before transmitting on the air");
+
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxPackets, 1u, "Concurrent CE2 UL SDU must deliver intact");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 1u, "Retransmitted CE2 DL SDU must deliver once");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, dlPayloadBytes, "DL SDU byte count must match");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                              2u,
+                              "Only Attempt 1 and Retx #1 NPDCCH must transmit (no spurious Retx #2)");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              2u,
+                              "Only Attempt 1 and Retx #1 NPDSCH must transmit");
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              2u,
+                              "Exactly 2 NPUSCH_F2 feedbacks (1 NACK + 1 ACK) must transmit");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 1u, "DL newTxCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount,
+                              1u,
+                              "Only Attempt 1 genuine NACK must be counted (no retx timeout NACK)");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount,
+                              1u,
+                              "Exactly 1 DL HARQ retransmission must be counted");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "DL droppedCount must be 0");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 1u, "DL ackCount must be 1");
+    }
+
+    /**
+     * @brief Verify ReserveDlSlot deferral by booked PHY broadcast slots (FindNextFreeDlTime /
+     * long SIB31-NB broadcasts) arms post-reservation ackTimeout for both DL new-TX and DL retx
+     * with zero overlapping UE UL TX windows.
+     */
+    void VerifyDlDeferredByBookedPhyBroadcastSlotNoPrematureTimeout()
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr uint32_t dlPayloadBytes = 32;
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double dlJamLossDb = enbTxDbm - (dlNoiseDbm - 45.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto satNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+        NbIotHelper::InstallGroundGeocentricMobility(ueNode, 0.0, 0.0, 0.0);
+        auto satMob = satNode->GetObject<MobilityModel>();
+        auto ueMob = ueNode->GetObject<MobilityModel>();
+
+        auto ntnModel = CreateObject<NbIotNtnModel>();
+        ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_REGENERATIVE);
+        ntnModel->SetOrbitType(NbIotNtnOrbitType::LEO);
+        ntnModel->SetSatelliteMobility(satMob);
+        ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+        ntnModel->SetGnssPreCompensationEnabled(true);
+        ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+        ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+        ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+        ntnModel->AssignStreams(996);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlNormalLossDb);
+        ulLoss->SetDefaultLoss(ulNormalLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        // Configure 64 SIB31-NB repetitions -> 8 SF * 64 = 512 ms booked PHY broadcast slot
+        // repeating every 1,000 ms (t = 1 ms, 1,001 ms, 2,001 ms).
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(MilliSeconds(1000)));
+        enbPhy->SetAttribute("Sib31Repetitions", UintegerValue(64));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(satMob);
+        enbPhy->SetNtnModel(ntnModel);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(997);
+
+        const auto ntnCeConfigs = NbIotSpec::GetDefaultNtnCeConfigs(NbIotNtnOrbitType::LEO);
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ntnCeConfigs);
+        enbMac->SetNumHarqProcesses(2);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetPhy(enbPhy);
+        enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxObserver::HandleUlSdu, &ulRx));
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetNtnModel(ntnModel);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(998);
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetCeConfigs(ntnCeConfigs);
+        ueMac->SetForcedCeLevel(NbIotCoverageLevel::CE0);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(999);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(ntnModel);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        // Jam SDU #2 Attempt 1 NPDSCH (2nd unicast DL NPDSCH overall) so its NACK arrives right
+        // after the t=2,001 ms 512 ms SIB31-NB broadcast books m_dlAirSlots.
+        dlObs.dlLoss = dlLoss;
+        dlObs.dlNormalDb = dlNormalLossDb;
+        dlObs.dlJamDb = dlJamLossDb;
+        dlObs.jamNpdschOrdinal = 2;
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&DlAirAndJamObserver::OnDlTx, &dlObs));
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&UlAirObserver::OnUlTx, &ulObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        // 1) Initial RA + UL SDU completes well before t = 1,001 ms.
+        Simulator::Schedule(MilliSeconds(540),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(16));
+
+        // 2) Part A (DL New TX): enqueue SDU #1 at t = 1,010 ms right after Beacon #2 books
+        //    [1,002 ms, 1,514 ms] SIB31-NB in PHY m_dlAirSlots (buggy timeout ~156 ms vs 504 ms
+        //    PHY broadcast deferral).
+        NbIotHarqStats statsBeforeSdu1AirTx{};
+        NbIotHarqStats statsAfterSdu1{};
+        Simulator::Schedule(MilliSeconds(1010),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(dlPayloadBytes));
+        Simulator::Schedule(MilliSeconds(1400),
+                            [&]() { statsBeforeSdu1AirTx = enbMac->GetAggregateDlHarqStats(); });
+        Simulator::Schedule(MilliSeconds(1900),
+                            [&]() { statsAfterSdu1 = enbMac->GetAggregateDlHarqStats(); });
+
+        // 3) Part B (DL Retx): enqueue SDU #2 at t = 1,972 ms so Attempt 1 NPDSCH (jammed) ends at
+        //    ~1,989 ms and its NPUSCH_F2 NACK reaches eNB at ~2,009 ms, right after Beacon #3
+        //    books [2,002 ms, 2,514 ms] SIB31-NB in PHY m_dlAirSlots.
+        NbIotHarqStats statsBeforeSdu2RetxAirTx{};
+        Simulator::Schedule(MilliSeconds(1972),
+                            &NbIotEnbMac::EnqueueDlSdu,
+                            enbMac,
+                            ueImsi,
+                            Create<Packet>(dlPayloadBytes));
+        Simulator::Schedule(MilliSeconds(2400),
+                            [&]() { statsBeforeSdu2RetxAirTx = enbMac->GetAggregateDlHarqStats(); });
+
+        Simulator::Stop(Seconds(3.0));
+        Simulator::Run();
+
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(ulRx.rxPackets, 1u, "Initial LEO CE0 UL SDU must deliver");
+        NS_TEST_ASSERT_MSG_EQ(dlObs.jammedNpdsch,
+                              true,
+                              "Jammer must corrupt SDU #2 Attempt 1 NPDSCH");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                    3u,
+                                    "SDU #1, SDU #2 Attempt 1, and SDU #2 Retx #1 must transmit");
+
+        // Part A assertions (DL new-TX deferred by booked PHY broadcast slot)
+        if (!dlObs.unicastDlNpdcchTimes.empty())
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[0],
+                MilliSeconds(1500),
+                "SDU #1 DL NPDCCH must be deferred past the 512 ms SIB31-NB broadcast slot");
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeSdu1AirTx.nackCount,
+            0u,
+            "Booked PHY broadcast slot deferral must not trigger premature new-TX ACK timeout");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeSdu1AirTx.retxCount,
+                              0u,
+                              "No spurious new-TX retx may occur during SIB31-NB deferral");
+        NS_TEST_EXPECT_MSG_EQ(statsAfterSdu1.ackCount, 1u, "SDU #1 must be ACKed cleanly");
+        NS_TEST_EXPECT_MSG_EQ(statsAfterSdu1.nackCount, 0u, "SDU #1 must have 0 NACKs");
+        NS_TEST_EXPECT_MSG_EQ(statsAfterSdu1.retxCount, 0u, "SDU #1 must have 0 retxs");
+
+        // Part B assertions (DL retx deferred by booked PHY broadcast slot)
+        if (dlObs.unicastDlNpdcchTimes.size() >= 3u)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[2],
+                MilliSeconds(2500),
+                "SDU #2 DL Retx #1 must be deferred past Beacon #3's 512 ms SIB31-NB slot");
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            statsBeforeSdu2RetxAirTx.nackCount - statsAfterSdu1.nackCount,
+            1u,
+            "Booked PHY broadcast slot deferral must not trigger premature RecordRetx ACK timeout");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeSdu2RetxAirTx.retxCount,
+                              1u,
+                              "Only 1 retx must be scheduled during Beacon #3 SIB31-NB deferral");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeSdu2RetxAirTx.droppedCount,
+                              0u,
+                              "Deferred DL Retx #1 must not drop during SIB31-NB deferral");
+
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 2u, "Both DL SDUs must be delivered once");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, 2u * dlPayloadBytes, "Delivered DL bytes must match");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              3u,
+                              "Total unicast DL NPDSCH count must be exactly 3 (1 + 2)");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 2u, "Final newTxCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 2u, "Final ackCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount,
+                              1u,
+                              "Final nackCount must equal 1 (only jammed SDU #2 Attempt 1)");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 1u, "Final retxCount must equal 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "Final droppedCount must be 0");
+    }
+
+    /**
+     * @brief Run a Rel-17 NTN Transparent CE1 or CE2 DL-deferred-by-UL-burst scenario and verify
+     * zero premature DL HARQ ACK timeouts or spurious retransmissions on a 0% BLER channel.
+     *
+     * @param orbitType NTN orbit class (LEO or GEO).
+     * @param ceLevel Coverage enhancement level (CE1 or CE2).
+     * @param ulPayloadBytes UL SDU payload size (bytes).
+     * @param dlPayloadBytes DL SDU payload size (bytes).
+     * @param triggerGrantOrdinal 1-based DCI_N0 ordinal after which DL SDU is enqueued.
+     * @param enqueueDelayAfterDciMs Delay after the trigger DCI_N0 satellite TX before enqueueing
+     * the DL SDU (ms).
+     * @param minExpectedDeferralMs Minimum expected deferral between DL enqueue and air TX (ms).
+     * @param stopTime Simulation stop duration.
+     * @param seedBase Base RNG stream seed for this run.
+     */
+    void RunNtnTransparentCeDeferredDlScenario(NbIotNtnOrbitType orbitType,
+                                             NbIotCoverageLevel ceLevel,
+                                             uint32_t ulPayloadBytes,
+                                             uint32_t dlPayloadBytes,
+                                             size_t triggerGrantOrdinal,
+                                             uint32_t enqueueDelayAfterDciMs,
+                                             uint32_t minExpectedDeferralMs,
+                                             Time stopTime,
+                                             int64_t seedBase)
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        constexpr double dlFreqHz = 2170.0e6;
+        constexpr double ulFreqHz = 1980.0e6;
+        constexpr double enbTxDbm = 43.0;
+        constexpr double ueTxDbm = 23.0;
+        constexpr double ueNfDb = 7.0;
+        constexpr double enbNfDb = 5.0;
+        const double dlNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + ueNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double ulNoiseDbm = NB_IOT_THERMAL_NOISE_DBM_HZ + enbNfDb +
+                                  10.0 * std::log10(NB_IOT_CARRIER_BANDWIDTH_HZ);
+        const double dlNormalLossDb = enbTxDbm - (dlNoiseDbm + 20.0);
+        const double ulNormalLossDb = ueTxDbm - (ulNoiseDbm + 20.0);
+
+        auto satNode = CreateObject<Node>();
+        auto gwNode = CreateObject<Node>();
+        auto ueNode = CreateObject<Node>();
+        if (orbitType == NbIotNtnOrbitType::GEO)
+        {
+            NbIotHelper::InstallGeoSatelliteMobility(satNode, 128.0, 35786.0);
+            NbIotHelper::InstallGroundGeocentricMobility(gwNode, 37.5, 127.0, 0.0);
+            NbIotHelper::InstallGroundGeocentricMobility(ueNode, 35.1, 129.0, 0.0);
+        }
+        else
+        {
+            NbIotHelper::InstallLeoSatelliteMobility(satNode, 600.0, 53.0, 0.0, 0.0);
+            NbIotHelper::InstallGroundGeocentricMobility(gwNode, 0.0, 0.0, 0.0);
+            NbIotHelper::InstallGroundGeocentricMobility(ueNode, 1.0, 1.0, 0.0);
+        }
+        auto satMob = satNode->GetObject<MobilityModel>();
+        auto gwMob = gwNode->GetObject<MobilityModel>();
+        auto ueMob = ueNode->GetObject<MobilityModel>();
+
+        auto ntnModel = CreateObject<NbIotNtnModel>();
+        ntnModel->SetPayloadMode(NbIotNtnPayloadMode::NTN_TRANSPARENT);
+        ntnModel->SetOrbitType(orbitType);
+        ntnModel->SetSatelliteMobility(satMob);
+        ntnModel->SetGatewayMobility(gwMob);
+        ntnModel->SetCarrierFrequencyHz(ulFreqHz);
+        ntnModel->SetGnssPreCompensationEnabled(true);
+        ntnModel->SetAttribute("GnssPositionErrorStdM", DoubleValue(0.0));
+        ntnModel->SetAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+        ntnModel->SetAttribute("UlSyncValidityDuration", TimeValue(Seconds(30.0)));
+        ntnModel->AssignStreams(seedBase);
+
+        auto dlChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto ulChannel = CreateObject<MultiModelSpectrumChannel>();
+        auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(dlNormalLossDb);
+        ulLoss->SetDefaultLoss(ulNormalLossDb);
+        dlChannel->SetPropagationDelayModel(delayModel);
+        dlChannel->AddPropagationLossModel(dlLoss);
+        ulChannel->SetPropagationDelayModel(delayModel);
+        ulChannel->AddPropagationLossModel(ulLoss);
+
+        auto enbPhy = CreateObject<NbIotEnbPhy>();
+        enbPhy->SetAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+        enbPhy->SetCellId(1);
+        enbPhy->SetDlCenterFrequencyHz(dlFreqHz);
+        enbPhy->SetUlCenterFrequencyHz(ulFreqHz);
+        enbPhy->SetTxPowerDbm(enbTxDbm);
+        enbPhy->SetNoiseFigureDb(enbNfDb);
+        enbPhy->SetMobility(gwMob);
+        enbPhy->SetNtnModel(ntnModel);
+        enbPhy->SetTxChannel(dlChannel);
+        enbPhy->SetChannel(ulChannel);
+        enbPhy->GetErrorModel()->AssignStreams(seedBase + 1);
+
+        const auto ntnCeConfigs = NbIotSpec::GetDefaultNtnCeConfigs(orbitType);
+        auto enbMac = CreateObject<NbIotEnbMac>();
+        enbMac->SetCeConfigs(ntnCeConfigs);
+        enbMac->SetNumHarqProcesses(2);
+        enbMac->SetMaxHarqRetx(3);
+        enbMac->SetHarqFeedbackDisabled(false);
+        enbMac->SetAttribute("UeInactivityTimer", TimeValue(Seconds(30.0)));
+        enbMac->SetPhy(enbPhy);
+        enbMac->SetUlSduRxCallback(MakeCallback(&UlSduRxObserver::HandleUlSdu, &ulRx));
+
+        auto uePhy = CreateObject<NbIotUePhy>();
+        uePhy->SetCellId(1);
+        uePhy->SetImsi(ueImsi);
+        uePhy->SetDlCenterFrequencyHz(dlFreqHz);
+        uePhy->SetUlCenterFrequencyHz(ulFreqHz);
+        uePhy->SetTxPowerDbm(ueTxDbm);
+        uePhy->SetNoiseFigureDb(ueNfDb);
+        uePhy->SetMobility(ueMob);
+        uePhy->SetNtnModel(ntnModel);
+        uePhy->SetChannel(dlChannel);
+        uePhy->SetTxChannel(ulChannel);
+        uePhy->GetErrorModel()->AssignStreams(seedBase + 2);
+
+        auto ueRrc = CreateObject<NbIotUeRrc>();
+        ueRrc->SetAttribute("InactivityTimer", TimeValue(Seconds(30.0)));
+        ueRrc->SetPhy(uePhy);
+
+        auto ueMac = CreateObject<NbIotUeMac>();
+        ueMac->SetImsi(ueImsi);
+        ueMac->SetCeConfigs(ntnCeConfigs);
+        ueMac->SetForcedCeLevel(ceLevel);
+        ueMac->SetPhy(uePhy);
+        ueMac->SetRrc(ueRrc);
+        ueMac->AssignStreams(seedBase + 3);
+        ueMac->SetDlSduRxCallback(MakeCallback(&DlSduRxObserver::HandleDlSdu, &dlRx));
+
+        cleanup.Track(enbMac);
+        cleanup.Track(enbPhy);
+        cleanup.Track(ueMac);
+        cleanup.Track(ueRrc);
+        cleanup.Track(uePhy);
+        cleanup.Track(ntnModel);
+        cleanup.Track(dlChannel);
+        cleanup.Track(ulChannel);
+
+        const Time feederDelay = ntnModel->ComputeFeederOneWayDelay();
+        bool dlQueued = false;
+        Time dlEnqueueTime = Seconds(0);
+
+        dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+            if (count != triggerGrantOrdinal || dlQueued)
+            {
+                return;
+            }
+            dlQueued = true;
+            Simulator::Schedule(MilliSeconds(enqueueDelayAfterDciMs), [&]() {
+                dlEnqueueTime = Simulator::Now();
+                enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(dlPayloadBytes));
+            });
+        };
+
+        dlChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&DlAirAndJamObserver::OnDlTx, &dlObs));
+        ulChannel->TraceConnectWithoutContext("TxSigParams",
+                                              MakeCallback(&UlAirObserver::OnUlTx, &ulObs));
+
+        uePhy->StartOperation();
+        enbPhy->StartOperation();
+
+        // Allow initial t=1 ms NPBCH + SIB31-NB broadcast to reach UE before starting RA.
+        const Time ulStartTime =
+            (orbitType == NbIotNtnOrbitType::GEO) ? MilliSeconds(400) : MilliSeconds(100);
+        Simulator::Schedule(ulStartTime,
+                            &NbIotUeMac::EnqueueUlSdu,
+                            ueMac,
+                            Create<Packet>(ulPayloadBytes));
+
+        Simulator::Stop(stopTime);
+        Simulator::Run();
+        dlObs.onDciN0 = nullptr;
+
+        const NbIotHarqStats dlStats = enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(ueMac->IsConnected(),
+                              true,
+                              "NTN CE1/CE2 UE must complete initial RA");
+        NS_TEST_ASSERT_MSG_EQ(dlQueued,
+                              true,
+                              "NTN CE1/CE2 eNB must issue expected DCI_N0 grant(s)");
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                                    1u,
+                                    "NTN CE1/CE2 eNB must transmit deferred unicast DL NPDCCH");
+
+        // Subtract feederDelay from satellite TX timestamp to recover eNB txStart.
+        if (!dlObs.unicastDlNpdcchTimes.empty())
+        {
+            const Time enbTxStart = dlObs.unicastDlNpdcchTimes[0] - feederDelay;
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                enbTxStart - dlEnqueueTime,
+                MilliSeconds(minExpectedDeferralMs),
+                "NTN CE1/CE2 DL txStart must be deferred past the active UE UL burst window(s)");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxPackets, 1u, "NTN CE1/CE2 UL SDU must deliver intact");
+        NS_TEST_EXPECT_MSG_EQ(ulRx.rxBytes, ulPayloadBytes, "NTN CE1/CE2 UL bytes must match");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets, 1u, "NTN CE1/CE2 DL SDU must deliver once");
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxBytes, dlPayloadBytes, "NTN CE1/CE2 DL bytes must match");
+        NS_TEST_EXPECT_MSG_EQ(dlObs.unicastDlNpdschTimes.size(),
+                              1u,
+                              "0% BLER NTN CE1/CE2 deferred DL TB must transmit 1 NPDSCH");
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              1u,
+                              "0% BLER NTN CE1/CE2 deferred DL TB must trigger 1 NPUSCH_F2 ACK");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 1u, "NTN CE1/CE2 DL newTxCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 1u, "NTN CE1/CE2 DL ackCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlStats.nackCount,
+            0u,
+            "0% BLER NTN CE1/CE2 deferred DL TB must record 0 premature-timeout NACKs");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlStats.retxCount,
+            0u,
+            "0% BLER NTN CE1/CE2 deferred DL TB must record 0 spurious retransmissions");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "NTN CE1/CE2 DL droppedCount must be 0");
+    }
+
+    /**
+     * @brief Verify post-reservation DL ACK timeout liveness: when a deferred CE2 DL TB's Attempt
+     * 1 NPDCCH is genuinely jammed (UE DTX), OnAckTimeout must NOT fire before txStart, MUST fire
+     * after txStart + DL + k1 + ACK, and must recover via exactly 1 HARQ retransmission.
+     */
+    void VerifyDeferredDlStillTimesOutAndRecoversOnGenuineDtx()
+    {
+        DlSduRxObserver dlRx;
+        UlSduRxObserver ulRx;
+        DlAirAndJamObserver dlObs;
+        UlAirObserver ulObs;
+        SimulatorCleanupGuard cleanup;
+
+        constexpr uint64_t ueImsi = 1;
+        TerrestrialRig rig = BuildTerrestrialRig(ueImsi,
+                                                 NbIotCoverageLevel::CE2,
+                                                 1,
+                                                 3,
+                                                 1010,
+                                                 dlRx,
+                                                 ulRx,
+                                                 dlObs,
+                                                 ulObs,
+                                                 cleanup);
+
+        // Jam Attempt 1 unicast DL NPDCCH of TB A (UE DTX -> zero NPUSCH_F2 feedback).
+        dlObs.jamNpdcchOrdinal = 1;
+
+        bool dlQueued = false;
+        bool sampledBeforeAirTx = false;
+        NbIotHarqStats statsBeforeAirTx{};
+
+        dlObs.onDciN0 = [&](size_t count, Time /* txTime */) {
+            if (count != 1u || dlQueued)
+            {
+                return;
+            }
+            dlQueued = true;
+            // Enqueue 2 SDUs on a 1-process HARQ manager so TB B keeps RunScheduler ticking across
+            // TB A's post-reservation DTX ACK timeout to dispatch TB A's retransmission cleanly.
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(14));
+                rig.enbMac->EnqueueDlSdu(ueImsi, Create<Packet>(16));
+            });
+            Simulator::Schedule(MilliSeconds(1500), [&]() {
+                sampledBeforeAirTx = true;
+                statsBeforeAirTx = rig.enbMac->GetAggregateDlHarqStats();
+            });
+        };
+
+        rig.uePhy->StartOperation();
+        rig.enbPhy->StartOperation();
+
+        Simulator::Schedule(MilliSeconds(50),
+                            &NbIotUeMac::EnqueueUlSdu,
+                            rig.ueMac,
+                            Create<Packet>(12));
+
+        Simulator::Stop(Seconds(8.0));
+        Simulator::Run();
+        dlObs.onDciN0 = nullptr;
+
+        const NbIotHarqStats dlStats = rig.enbMac->GetAggregateDlHarqStats();
+
+        NS_TEST_ASSERT_MSG_EQ(dlQueued, true, "DTX liveness CE2 UL grant must fire");
+        NS_TEST_ASSERT_MSG_EQ(sampledBeforeAirTx, true, "DTX liveness pre-TX snapshot must run");
+        NS_TEST_ASSERT_MSG_EQ(dlObs.jammedNpdcch,
+                              true,
+                              "Jammer must intercept TB A Attempt 1 NPDCCH");
+        NS_TEST_ASSERT_MSG_EQ(dlObs.unicastDlNpdcchTimes.size(),
+                              3u,
+                              "Must transmit TB A Attempt 1, TB A Retx #1, and TB B");
+
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.nackCount,
+                              0u,
+                              "Timeout must not fire before deferred TB A transmits on the air");
+        NS_TEST_EXPECT_MSG_EQ(statsBeforeAirTx.retxCount,
+                              0u,
+                              "Retx must not be scheduled before deferred TB A transmits");
+        if (dlObs.unicastDlNpdcchTimes.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlObs.unicastDlNpdcchTimes[1] - dlObs.unicastDlNpdcchTimes[0],
+                MilliSeconds(350),
+                "Post-reservation ACK timeout must still fire after jammed Attempt 1 txStart and "
+                "trigger Retx #1");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(dlRx.rxPackets,
+                              2u,
+                              "Both TB A (recovered via retx) and TB B must deliver intact");
+        if (dlRx.sizes.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[0], 14u, "First delivered SDU must be TB A (14 B)");
+            NS_TEST_EXPECT_MSG_EQ(dlRx.sizes[1], 16u, "Second delivered SDU must be TB B (16 B)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(ulObs.feedbacks.size(),
+                              2u,
+                              "Only Retx #1 of TB A and TB B must send NPUSCH_F2 ACKs");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.newTxCount, 2u, "DTX liveness newTxCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.nackCount, 1u, "DTX liveness nackCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.retxCount, 1u, "DTX liveness retxCount must be 1");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.ackCount, 2u, "DTX liveness ackCount must be 2");
+        NS_TEST_EXPECT_MSG_EQ(dlStats.droppedCount, 0u, "DTX liveness droppedCount must be 0");
+    }
+
+    void DoRun() override
+    {
+        VerifyCe2DlNewTxDeferredByUlBurstNoPrematureTimeout();
+        VerifyCe2PureDlMultiSegmentAckWindowDeferralNoPrematureTimeout();
+        RunCe1StackedUlBurstsScenario(3);
+        RunCe1StackedUlBurstsScenario(0);
+        VerifyCe2MaxRetx0NoPrematureDropOrZombieFalseAck();
+        RunDlRetxDeferredByUlBurstScenario(1);
+        RunDlRetxDeferredByUlBurstScenario(3);
+        VerifyDlDeferredByBookedPhyBroadcastSlotNoPrematureTimeout();
+        // NTN LEO Transparent CE2: 2 stacked 384 ms UL bursts (768 ms) + K_offset (~56 ms)
+        RunNtnTransparentCeDeferredDlScenario(NbIotNtnOrbitType::LEO,
+                                              NbIotCoverageLevel::CE2,
+                                              4,
+                                              6,
+                                              2,
+                                              25,
+                                              700,
+                                              Seconds(6.0),
+                                              1000);
+        // NTN GEO Transparent CE1: 2 stacked 256 ms UL bursts (512 ms) after ~560 ms K_offset
+        RunNtnTransparentCeDeferredDlScenario(NbIotNtnOrbitType::GEO,
+                                              NbIotCoverageLevel::CE1,
+                                              30,
+                                              16,
+                                              2,
+                                              460,
+                                              450,
+                                              Seconds(10.0),
+                                              1004);
+        // NTN GEO Transparent CE2: 1,536 ms 3.75 kHz UL burst after ~560 ms K_offset
+        RunNtnTransparentCeDeferredDlScenario(NbIotNtnOrbitType::GEO,
+                                              NbIotCoverageLevel::CE2,
+                                              2,
+                                              6,
+                                              1,
+                                              460,
+                                              1400,
+                                              Seconds(12.0),
+                                              1008);
+        VerifyDeferredDlStillTimesOutAndRecoversOnGenuineDtx();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief Test suite for NB-IoT HARQ, PSM/eDRX RRC, and energy model.
  */
 class NbIotHarqAndEnergyTestSuite : public TestSuite
@@ -4734,6 +6378,8 @@ class NbIotHarqAndEnergyTestSuite : public TestSuite
         AddTestCase(new NbIotHarqUntoggledNdiDuplicateAndAckTestCase(),
                     TestCase::Duration::QUICK);
         AddTestCase(new NbIotFeedbackDisabledUlHarqExclusionTestCase(),
+                    TestCase::Duration::QUICK);
+        AddTestCase(new NbIotDlHarqPostReservationAckTimeoutTestCase(),
                     TestCase::Duration::QUICK);
     }
 };

@@ -651,38 +651,64 @@ NbIotEnbMac::AddUeUlWindow(UeContext& ueCtx, Time ueTxStart, Time ueTxEnd)
 }
 
 Time
-NbIotEnbMac::ReserveDlSlot(UeContext* ueCtx, double dlTotalDurationMs)
+NbIotEnbMac::ReserveDlSlot(UeContext* ueCtx,
+                           double dlTotalDurationMs,
+                           double ackDelayMs,
+                           double ackWindowDurationMs)
 {
     const Time now = Simulator::Now();
     Time txStart = std::max(now, m_dlBusyUntil);
     const Time dur = MilliSeconds(dlTotalDurationMs);
     const Time oneWay = EstimateOneWayDelay();
+    const bool hasAckWindow = (ackWindowDurationMs > 0.0);
+    const Time ackDelay = MilliSeconds(ackDelayMs);
+    const Time ackWinDur = MilliSeconds(ackWindowDurationMs);
 
     if (m_phy)
     {
         txStart = m_phy->FindNextFreeDlTime(txStart, dur);
     }
 
-    // Ensure the DL arrival window at the UE does not overlap any scheduled UE UL TX window
-    // (HD-FDD Type B avoidance) or booked PHY broadcast slots (NPBCH / SIB31-NB).
+    // Ensure the DL arrival window (and any feedback-enabled NPUSCH Format 2 HARQ-ACK window)
+    // at the UE does not overlap any scheduled UE UL TX window (HD-FDD Type B avoidance) or
+    // booked PHY broadcast slots (NPBCH / SIB31-NB).
     bool adjusted = (ueCtx && !ueCtx->ueUlTxWindows.empty());
     int guard = 0;
     while (adjusted && guard < 32)
     {
         adjusted = false;
         guard++;
-        Time ueRxStart = txStart + oneWay;
-        Time ueRxEnd = ueRxStart + dur;
+        const Time ueRxStart = txStart + oneWay;
+        const Time ueRxEnd = ueRxStart + dur;
         for (const auto& win : ueCtx->ueUlTxWindows)
         {
             if (ueRxStart < win.second + MilliSeconds(2) &&
                 ueRxEnd > win.first - MilliSeconds(2))
             {
-                Time neededTxStart = win.second + MilliSeconds(3) - oneWay;
+                const Time neededTxStart = win.second + MilliSeconds(3) - oneWay;
                 if (neededTxStart > txStart)
                 {
                     txStart = neededTxStart;
                     adjusted = true;
+                }
+            }
+            else if (hasAckWindow)
+            {
+                const Time ueAckStart = ueRxEnd + ackDelay;
+                const Time ueAckEnd = ueAckStart + ackWinDur;
+                if (ueAckStart < win.second + MilliSeconds(2) &&
+                    ueAckEnd > win.first - MilliSeconds(2))
+                {
+                    Time neededTxStart = win.second + MilliSeconds(3) - oneWay - dur - ackDelay;
+                    if (neededTxStart + oneWay + dur > win.first - MilliSeconds(2))
+                    {
+                        neededTxStart = win.second + MilliSeconds(3) - oneWay;
+                    }
+                    if (neededTxStart > txStart)
+                    {
+                        txStart = neededTxStart;
+                        adjusted = true;
+                    }
                 }
             }
         }
@@ -708,7 +734,8 @@ void
 NbIotEnbMac::ScheduleDlTransmission(UeContext& ueCtx,
                                     const NbIotDci& dci,
                                     Ptr<Packet> macPdu,
-                                    uint16_t npdcchReps)
+                                    uint16_t npdcchReps,
+                                    std::optional<Time> reservedTxStart)
 {
     if (!m_phy || !macPdu)
     {
@@ -734,7 +761,19 @@ NbIotEnbMac::ScheduleDlTransmission(UeContext& ueCtx,
     const double k0Ms = static_cast<double>(std::max<uint32_t>(4, dci.schedulingDelayMs));
     const double totalDlMs = pdcchDurMs + k0Ms + pdschDurMs;
 
-    const Time txStart = ReserveDlSlot(&ueCtx, totalDlMs);
+    const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ueCtx.ceLevel)];
+    const bool hasHarqAck = !dci.harqFeedbackDisabled && !dci.isRar && !dci.isMsg4;
+    const double k1Ms = static_cast<double>(std::max<uint32_t>(12, dci.harqAckDelayMs));
+    const double ackDurMs = NbIotSpec::GetNpuschF2DurationMs(ceCfg.ulScs) *
+                            static_cast<double>(std::max<uint16_t>(1, ceCfg.npuschRepetitions));
+    const double ackWindowMs = ackDurMs + NB_IOT_HD_FDD_SWITCH_MS + 2.0;
+
+    const Time txStart = reservedTxStart.has_value()
+                             ? reservedTxStart.value()
+                             : ReserveDlSlot(&ueCtx,
+                                             totalDlMs,
+                                             hasHarqAck ? k1Ms : 0.0,
+                                             hasHarqAck ? ackWindowMs : 0.0);
     const Time now = Simulator::Now();
     const Time delayToPdcch = std::max(Seconds(0), txStart - now);
     const Time delayToPdsch = delayToPdcch + MilliSeconds(pdcchDurMs + k0Ms);
@@ -743,17 +782,101 @@ NbIotEnbMac::ScheduleDlTransmission(UeContext& ueCtx,
     Simulator::Schedule(delayToPdsch, &NbIotEnbPhy::SendNpdsch, m_phy, dci, macPdu->Copy());
 
     // If HARQ-ACK feedback is enabled (and not RAR/Msg4 control), predict UE's NPUSCH F2 TX window
-    if (!dci.harqFeedbackDisabled && !dci.isRar && !dci.isMsg4)
+    if (hasHarqAck)
     {
-        const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ueCtx.ceLevel)];
         const Time oneWay = EstimateOneWayDelay();
-        const double ackDurMs = NbIotSpec::GetNpuschF2DurationMs(ceCfg.ulScs) *
-                                static_cast<double>(std::max<uint16_t>(1, ceCfg.npuschRepetitions));
-        const Time ueAckStart =
-            txStart + oneWay + MilliSeconds(totalDlMs + static_cast<double>(dci.harqAckDelayMs));
-        const Time ueAckEnd = ueAckStart + MilliSeconds(ackDurMs + NB_IOT_HD_FDD_SWITCH_MS + 2.0);
+        const Time ueAckStart = txStart + oneWay + MilliSeconds(totalDlMs + k1Ms);
+        const Time ueAckEnd = ueAckStart + MilliSeconds(ackWindowMs);
         AddUeUlWindow(ueCtx, ueAckStart, ueAckEnd);
     }
+}
+
+bool
+NbIotEnbMac::ScheduleDlHarqTx(UeContext& ueCtx,
+                              uint8_t harqId,
+                              NbIotDci dci,
+                              Ptr<Packet> macPdu,
+                              bool isRetx)
+{
+    if (!m_phy || !ueCtx.dlHarq)
+    {
+        return false;
+    }
+
+    Ptr<Packet> pdu = macPdu;
+    if (isRetx)
+    {
+        const auto& proc = ueCtx.dlHarq->GetProcess(harqId);
+        if (!proc.busy || !proc.txPacket)
+        {
+            return false;
+        }
+        dci = proc.lastDci;
+        dci.harqProcessId = harqId;
+        dci.ndi = proc.ndi;
+        dci.harqFeedbackDisabled = proc.feedbackDisabled;
+        pdu = proc.txPacket;
+    }
+
+    if (!pdu)
+    {
+        return false;
+    }
+
+    const uint32_t specTbsBits = NbIotSpec::GetDlTbsBits(dci.mcs, dci.resourceIndex);
+    const uint32_t effectiveTbsBits =
+        (dci.tbsBits > 0) ? std::min(dci.tbsBits, specTbsBits) : specTbsBits;
+    NS_ASSERT_MSG(pdu->GetSize() * 8 <= effectiveTbsBits,
+                  "DL MAC PDU (" << pdu->GetSize() << " B) exceeds TB budget ("
+                                 << effectiveTbsBits << " bits)");
+    if (pdu->GetSize() * 8 > effectiveTbsBits)
+    {
+        NS_LOG_ERROR("Dropping oversized DL MAC PDU (" << pdu->GetSize() << " B > "
+                                                       << effectiveTbsBits << " bits)");
+        return false;
+    }
+
+    const auto& ceCfg = m_ceConfigs[static_cast<uint8_t>(ueCtx.ceLevel)];
+    const uint16_t pdcchRep = std::max<uint16_t>(1, ceCfg.npdcchRepetitions);
+    const double pdcchDurMs = static_cast<double>(pdcchRep) * NB_IOT_SUBFRAME_MS;
+    const double pdschDurMs = NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
+    const double k0Ms = static_cast<double>(std::max<uint32_t>(4, dci.schedulingDelayMs));
+    const double totalDlMs = pdcchDurMs + k0Ms + pdschDurMs;
+
+    const bool hasHarqAck = !dci.harqFeedbackDisabled && !dci.isRar && !dci.isMsg4;
+    const double k1Ms = static_cast<double>(std::max<uint32_t>(12, dci.harqAckDelayMs));
+    const double ackDurMs = NbIotSpec::GetNpuschF2DurationMs(ceCfg.ulScs) *
+                            static_cast<double>(std::max<uint16_t>(1, ceCfg.npuschRepetitions));
+    const double ackWindowMs = ackDurMs + NB_IOT_HD_FDD_SWITCH_MS + 2.0;
+
+    // Reserve DL slot before recording HARQ TX so ackTimeout covers any HD-FDD UL window or
+    // booked PHY broadcast deferral (3GPP TS 36.321 Sec. 5.3.1 / TS 36.213 Sec. 16.4.2).
+    const Time txStart = ReserveDlSlot(&ueCtx,
+                                       totalDlMs,
+                                       hasHarqAck ? k1Ms : 0.0,
+                                       hasHarqAck ? ackWindowMs : 0.0);
+    const Time now = Simulator::Now();
+    const Time rtt = EstimateOneWayDelay() * 2;
+    const Time ackTimeout = std::max(Seconds(0), txStart - now) + rtt +
+                            MilliSeconds(totalDlMs + k1Ms + ackDurMs + 120.0);
+
+    Ptr<Packet> txPdu = nullptr;
+    if (isRetx)
+    {
+        txPdu = ueCtx.dlHarq->RecordRetx(harqId, dci, ackTimeout);
+        if (!txPdu)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        dci.ndi = ueCtx.dlHarq->RecordNewTx(harqId, pdu, dci, ackTimeout);
+        txPdu = pdu;
+    }
+
+    ScheduleDlTransmission(ueCtx, dci, txPdu, pdcchRep, txStart);
+    return true;
 }
 
 void
@@ -1470,8 +1593,12 @@ void
 NbIotEnbMac::RunScheduler()
 {
     NS_LOG_FUNCTION(this);
+    if (!m_phy)
+    {
+        return;
+    }
+
     bool moreWorkPending = false;
-    const Time rtt = EstimateOneWayDelay() * 2;
 
     for (auto& [rnti, ctx] : m_ueContexts)
     {
@@ -1488,22 +1615,8 @@ NbIotEnbMac::RunScheduler()
             auto retxId = ctx.dlHarq->GetPendingRetxProcess();
             if (retxId.has_value())
             {
-                const uint8_t hId = retxId.value();
-                NbIotDci dci = ctx.dlHarq->GetProcess(hId).lastDci;
-                const double pdschDurMs =
-                    NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
-                const double ackDurMs =
-                    NbIotSpec::GetNpuschF2DurationMs(ceCfg.ulScs) *
-                    static_cast<double>(std::max<uint16_t>(1, ceCfg.npuschRepetitions));
-                const Time ackTimeout =
-                    std::max(Seconds(0), m_dlBusyUntil - Simulator::Now()) + rtt +
-                    MilliSeconds(static_cast<double>(ceCfg.npdcchRepetitions) + 4.0 + pdschDurMs +
-                                 static_cast<double>(dci.harqAckDelayMs) + ackDurMs + 120.0);
-
-                Ptr<Packet> retxPkt = ctx.dlHarq->RecordRetx(hId, dci, ackTimeout);
-                if (retxPkt)
+                if (ScheduleDlHarqTx(ctx, retxId.value(), NbIotDci{}, nullptr, true))
                 {
-                    ScheduleDlTransmission(ctx, dci, retxPkt, ceCfg.npdcchRepetitions);
                     moreWorkPending = true;
                 }
             }
@@ -1592,19 +1705,7 @@ NbIotEnbMac::RunScheduler()
                         dci.harqFeedbackDisabled = ctx.dlHarq->IsProcessFeedbackDisabled(hId);
                         dci.tbsBits = dlTbsBits;
 
-                        const double pdschDurMs =
-                            NbIotSpec::GetNpdschDurationMs(dci.resourceIndex, dci.repetitions);
-                        const double ackDurMs =
-                            NbIotSpec::GetNpuschF2DurationMs(ceCfg.ulScs) *
-                            static_cast<double>(std::max<uint16_t>(1, ceCfg.npuschRepetitions));
-                        const Time ackTimeout =
-                            std::max(Seconds(0), m_dlBusyUntil - Simulator::Now()) + rtt +
-                            MilliSeconds(static_cast<double>(ceCfg.npdcchRepetitions) + 4.0 +
-                                         pdschDurMs + static_cast<double>(dci.harqAckDelayMs) +
-                                         ackDurMs + 120.0);
-
-                        dci.ndi = ctx.dlHarq->RecordNewTx(hId, seg, dci, ackTimeout);
-                        ScheduleDlTransmission(ctx, dci, seg, ceCfg.npdcchRepetitions);
+                        ScheduleDlHarqTx(ctx, hId, dci, seg, false);
                     }
                     if (ctx.activeDlSdu.sdu || !ctx.dlSduQueue.empty())
                     {
