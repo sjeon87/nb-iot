@@ -7,6 +7,7 @@
 #include "ns3/boolean.h"
 #include "ns3/constant-position-mobility-model.h"
 #include "ns3/double.h"
+#include "ns3/geocentric-ecef-mobility-model.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/internet-stack-helper.h"
 #include "ns3/multi-model-spectrum-channel.h"
@@ -317,6 +318,68 @@ struct SysUlSduObserver
             rxPackets++;
             rxBytes += pkt->GetSize();
         }
+    }
+};
+
+/**
+ * @brief Recorded NbIotUeRrc SatelliteVisibility trace event.
+ */
+struct SysVisibilityRecord
+{
+    uint16_t cellId; ///< Reported serving cell ID
+    bool visible;    ///< Reported NTN satellite visibility
+};
+
+/**
+ * @brief Passive observer for NbIotUeRrc visibility traces, cell reselection callbacks, and RRC
+ * state transitions.
+ */
+struct SysRrcObserver
+{
+    std::vector<SysVisibilityRecord> visibilityEvents;              ///< SatelliteVisibility log
+    std::vector<uint16_t> reselections;                             ///< CellReselection targets
+    std::vector<std::pair<NbIotRrcState, NbIotRrcState>> stateLog;  ///< RRC state transitions
+
+    /**
+     * @brief Record a SatelliteVisibility trace emission from NbIotUeRrc.
+     *
+     * @param cellId Cell ID reported in the visibility trace.
+     * @param visible Visibility flag reported in the trace.
+     */
+    void OnVisibility(uint16_t cellId, bool visible)
+    {
+        visibilityEvents.push_back({cellId, visible});
+    }
+
+    /**
+     * @brief Record a cell reselection callback invocation from NbIotUeRrc.
+     *
+     * @param newCellId Newly selected serving cell ID.
+     */
+    void OnReselection(uint16_t newCellId)
+    {
+        reselections.push_back(newCellId);
+    }
+
+    /**
+     * @brief Record an RRC state transition trace from NbIotUeRrc.
+     *
+     * @param oldState Previous RRC state.
+     * @param newState New RRC state.
+     */
+    void OnRrcState(NbIotRrcState oldState, NbIotRrcState newState)
+    {
+        stateLog.emplace_back(oldState, newState);
+    }
+
+    /**
+     * @brief Clear all recorded events.
+     */
+    void Clear()
+    {
+        visibilityEvents.clear();
+        reselections.clear();
+        stateLog.clear();
     }
 };
 
@@ -2673,6 +2736,1008 @@ class NbIotCrossUeControlDciIsolationTestCase : public TestCase
 
 /**
  * @ingroup nb-iot-tests
+ * @brief Verify 3GPP TS 36.304 Sec. 5.2.3 and TS 36.331 Sec. 5.2.2 synchronization between
+ * NbIotUeRrc servingCellId and NbIotUePhy cellId across NbIotHelper::Attach() and direct
+ * NbIotUePhy::SetCellId() for cells with cellId >= 2.
+ *
+ * Covers multi-cell/multi-satellite PHY/RRC split-brain prevention (serving satellite visibility
+ * loss, strong neighbor handover, unrelated neighbor visibility loss) and suppression of spurious
+ * self-cell reselection on the attached serving cell's first beacon during RA or active sessions.
+ */
+class NbIotAttachRrcServingCellSyncTestCase : public TestCase
+{
+  public:
+    /**
+     * @brief Constructor.
+     */
+    NbIotAttachRrcServingCellSyncTestCase()
+        : TestCase("NB-IoT TS 36.304 and 36.331 RRC servingCellId sync with PHY on Attach and "
+                   "SetCellId")
+    {
+    }
+
+  private:
+    /**
+     * @brief Verify NbIotHelper::Attach() to cellId=2 prevents PHY/RRC split-brain when Cell 1's
+     * beacon (-95 dBm) arrives before Cell 2's beacon (-92 dBm, < 6 dB hysteresis):
+     * (1a) serving Satellite 2 visibility loss updates IsSatelliteVisible()/SatelliteVisibility and
+     *      reselects PHY to visible Cell 1,
+     * (1b) moving next to Cell 1 (+20 dB stronger) updates PHY to Cell 1,
+     * (1c) unrelated neighbor Cell 1 visibility loss is ignored so serving Cell 2's next beacon
+     *      never tears down an active Cell-2 session via spurious OnCellReselection(2).
+     */
+    void VerifyAttachMultiCellSplitBrainPrevention()
+    {
+        // Phase 1a: Serving Satellite 2 drops below MinElevationDeg after Cell 1 arrives first.
+        {
+            SysRrcObserver rrcObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(2);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                auto mob = CreateObject<ConstantPositionMobilityModel>();
+                mob->SetPosition(Vector(1000.0 * i, 0.0, 25.0));
+                enbNodes.Get(i)->AggregateObject(mob);
+            }
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(600.0, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureTerrestrial(925.0e6, 880.0e6, NbIotDeploymentMode::STANDALONE);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDevs.Get(1));
+
+            auto enb0 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto enb1 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(1));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enb0);
+            cleanup.Track(enb1);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            NS_TEST_ASSERT_MSG_EQ(enb0->GetCellId(), 1u, "First installed eNB must have cellId 1");
+            NS_TEST_ASSERT_MSG_EQ(enb1->GetCellId(), 2u, "Second installed eNB must have cellId 2");
+            NS_TEST_ASSERT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  2u,
+                                  "UE PHY must be attached to cellId 2");
+
+            Ptr<NbIotUeRrc> ueRrc = ueDev->GetRrc();
+            ueRrc->TraceConnectWithoutContext("SatelliteVisibility",
+                                              MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            ueRrc->SetCellReselectionCallback(
+                MakeCallback(&SysRrcObserver::OnReselection, &rrcObs));
+
+            // Neighbor Cell 1 arrives first at -95 dBm, followed by attached Cell 2 at -92 dBm.
+            ueRrc->HandleBeaconUpdate(1, -95.0, NbIotSib31Ntn{}, true);
+            ueRrc->HandleBeaconUpdate(2, -92.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  2u,
+                                  "Cell-2-attached UE must remain on Cell 2 when weaker Cell 1 "
+                                  "arrives before Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "No reselection must occur when weaker Cell 1 precedes serving "
+                                  "Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "No visibility change trace must fire while serving Cell 2 is "
+                                  "visible");
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "Serving Cell 2 must remain marked visible");
+
+            // Serving Satellite 2 drops below MinElevationDeg (visible = false).
+            ueRrc->HandleBeaconUpdate(2, -200.0, NbIotSib31Ntn{}, false);
+
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  false,
+                                  "RRC must mark serving Cell 2 invisible when visible=false "
+                                  "arrives");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  1u,
+                                  "SatelliteVisibility trace must fire on serving Cell 2 loss");
+            if (!rrcObs.visibilityEvents.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].cellId,
+                                      2u,
+                                      "Visibility loss trace must report serving cellId 2");
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].visible,
+                                      false,
+                                      "Visibility loss trace must report visible=false");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "Serving visibility loss alone must not trigger reselection");
+
+            // Visible neighbor Cell 1 arrives -> RRC must reselect PHY from Cell 2 to Cell 1.
+            ueRrc->HandleBeaconUpdate(1, -95.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  1u,
+                                  "RRC must reselect UE PHY to visible Cell 1 after serving Cell 2 "
+                                  "loses visibility");
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "UE must become visible again after reselecting to visible "
+                                  "Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  1u,
+                                  "Exactly one cell reselection callback must fire");
+            if (!rrcObs.reselections.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections[0],
+                                      1u,
+                                      "Cell reselection target must be visible Cell 1");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  2u,
+                                  "SatelliteVisibility trace must fire again on reselection to "
+                                  "Cell 1");
+            if (rrcObs.visibilityEvents.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[1].cellId,
+                                      1u,
+                                      "Reselection visibility trace must report new cellId 1");
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[1].visible,
+                                      true,
+                                      "Reselection visibility trace must report visible=true");
+            }
+        }
+
+        // Phase 1b: Moving next to Cell 1 (+20 dB stronger than Cell 2) updates PHY to Cell 1.
+        {
+            SysRrcObserver rrcObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(2);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                auto mob = CreateObject<ConstantPositionMobilityModel>();
+                mob->SetPosition(Vector(1000.0 * i, 0.0, 25.0));
+                enbNodes.Get(i)->AggregateObject(mob);
+            }
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(600.0, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureTerrestrial(925.0e6, 880.0e6, NbIotDeploymentMode::STANDALONE);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDevs.Get(1));
+
+            auto enb0 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto enb1 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(1));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enb0);
+            cleanup.Track(enb1);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            Ptr<NbIotUeRrc> ueRrc = ueDev->GetRrc();
+            ueRrc->TraceConnectWithoutContext("SatelliteVisibility",
+                                              MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            ueRrc->SetCellReselectionCallback(
+                MakeCallback(&SysRrcObserver::OnReselection, &rrcObs));
+
+            ueRrc->HandleBeaconUpdate(1, -95.0, NbIotSib31Ntn{}, true);
+            ueRrc->HandleBeaconUpdate(2, -92.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  2u,
+                                  "UE PHY must stay on Cell 2 prior to moving toward Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "Zero reselections must fire before Cell 1 exceeds +6 dB "
+                                  "hysteresis");
+
+            // UE moves right next to Cell 1 (+20 dB stronger than Cell 2's -92 dBm).
+            ueRrc->HandleBeaconUpdate(1, -72.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  1u,
+                                  "Moving next to Cell 1 (+20 dB stronger) must update UE PHY "
+                                  "cellId from 2 to 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  1u,
+                                  "Exactly one reselection callback must fire when Cell 1 is "
+                                  "+20 dB stronger");
+            if (!rrcObs.reselections.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections[0],
+                                      1u,
+                                      "Reselection callback must target Cell 1");
+            }
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  1u,
+                                  "SatelliteVisibility trace must report reselection to Cell 1");
+        }
+
+        // Phase 1c: Unrelated neighbor Cell 1 visibility loss must not tear down active Cell-2
+        // session when serving Cell 2's next beacon arrives (real NbIotUeMac wired).
+        {
+            SysRrcObserver rrcObs;
+            SysUlSduObserver enb2UlObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(2);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            for (uint32_t i = 0; i < 2; ++i)
+            {
+                auto mob = CreateObject<ConstantPositionMobilityModel>();
+                mob->SetPosition(Vector(1000.0 * i, 0.0, 25.0));
+                enbNodes.Get(i)->AggregateObject(mob);
+            }
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(700.0, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureTerrestrial(925.0e6, 880.0e6, NbIotDeploymentMode::STANDALONE);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDevs.Get(1));
+            helper->AssignStreams(enbDevs, ueDevs, 801);
+
+            auto enb0 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto enb1 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(1));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enb0);
+            cleanup.Track(enb1);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            // Suppress the automatic t=1 ms beacons so exact -95/-92 dBm beacons drive RRC while
+            // keeping real NbIotUeMac <-> NbIotUeRrc callbacks intact.
+            Ptr<MultiModelSpectrumChannel> dlChannel = helper->GetDownlinkChannel();
+            enb0->GetPhy()->SetTxChannel(nullptr);
+            enb1->GetPhy()->SetTxChannel(nullptr);
+            Simulator::Schedule(MilliSeconds(5),
+                                &NbIotPhy::SetTxChannel,
+                                enb1->GetPhy(),
+                                dlChannel);
+
+            Ptr<NbIotUeRrc> ueRrc = ueDev->GetRrc();
+            Ptr<NbIotUeMac> ueMac = ueDev->GetMac();
+            ueMac->SetFixedPreambleId(1);
+            ueRrc->TraceConnectWithoutContext("SatelliteVisibility",
+                                              MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            enb1->GetMac()->SetUlSduRxCallback(
+                MakeCallback(&SysUlSduObserver::OnUlSdu, &enb2UlObs));
+
+            Simulator::Schedule(MilliSeconds(10),
+                                &NbIotUeRrc::HandleBeaconUpdate,
+                                ueRrc,
+                                static_cast<uint16_t>(1),
+                                -95.0,
+                                NbIotSib31Ntn{},
+                                true);
+            Simulator::Schedule(MilliSeconds(15),
+                                &NbIotUeRrc::HandleBeaconUpdate,
+                                ueRrc,
+                                static_cast<uint16_t>(2),
+                                -92.0,
+                                NbIotSib31Ntn{},
+                                true);
+            Simulator::Schedule(MilliSeconds(20),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueMac,
+                                Create<Packet>(24));
+
+            bool connectedBefore = false;
+            uint16_t rntiBefore = 0;
+            NbIotRrcState rrcStateBefore = NbIotRrcState::RRC_IDLE;
+            bool visibleAfterNeighborLoss = false;
+            bool connectedAfter = false;
+            uint16_t rntiAfter = 0;
+            NbIotRrcState rrcStateAfter = NbIotRrcState::RRC_IDLE;
+            uint16_t cellIdAfter = 0;
+
+            Simulator::Schedule(MilliSeconds(600), [&]() {
+                connectedBefore = ueMac->IsConnected();
+                rntiBefore = ueMac->GetRnti();
+                rrcStateBefore = ueRrc->GetState();
+                // Unrelated neighbor Cell 1 drops below MinElevationDeg.
+                ueRrc->HandleBeaconUpdate(1, -200.0, NbIotSib31Ntn{}, false);
+                visibleAfterNeighborLoss = ueRrc->IsSatelliteVisible();
+            });
+            Simulator::Schedule(MilliSeconds(650), [&]() {
+                // Serving Cell 2 sends its regular beacon.
+                ueRrc->HandleBeaconUpdate(2, -92.0, NbIotSib31Ntn{}, true);
+                connectedAfter = ueMac->IsConnected();
+                rntiAfter = ueMac->GetRnti();
+                rrcStateAfter = ueRrc->GetState();
+                cellIdAfter = ueDev->GetPhy()->GetCellId();
+            });
+            Simulator::Schedule(MilliSeconds(700),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueMac,
+                                Create<Packet>(32));
+
+            Simulator::Stop(MilliSeconds(1500));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(connectedBefore,
+                                  true,
+                                  "UE must establish RRC_CONNECTED session on Cell 2");
+            NS_TEST_EXPECT_MSG_NE(rntiBefore, 0u, "UE must hold a valid C-RNTI on Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(rrcStateBefore,
+                                  NbIotRrcState::RRC_CONNECTED,
+                                  "UE RRC must be RRC_CONNECTED on Cell 2 prior to neighbor loss");
+            NS_TEST_EXPECT_MSG_EQ(visibleAfterNeighborLoss,
+                                  true,
+                                  "Unrelated neighbor Cell 1 visibility loss must not flip "
+                                  "IsSatelliteVisible() to false");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Unrelated neighbor Cell 1 visibility loss and serving Cell 2 "
+                                  "beacon must emit zero SatelliteVisibility traces");
+            NS_TEST_EXPECT_MSG_EQ(connectedAfter,
+                                  true,
+                                  "Serving Cell 2 beacon after neighbor Cell 1 loss must not tear "
+                                  "down MAC connection via spurious OnCellReselection(2)");
+            NS_TEST_EXPECT_MSG_EQ(rntiAfter,
+                                  rntiBefore,
+                                  "Serving Cell 2 beacon must preserve active C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(rrcStateAfter,
+                                  NbIotRrcState::RRC_CONNECTED,
+                                  "UE RRC must remain RRC_CONNECTED on Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(cellIdAfter, 2u, "UE PHY must remain on serving Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(enb2UlObs.rxPackets,
+                                  2u,
+                                  "Both UL SDUs must deliver cleanly to serving Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(enb2UlObs.rxBytes,
+                                  56u,
+                                  "Delivered UL bytes on Cell 2 must equal 24 + 32 bytes");
+        }
+    }
+
+    /**
+     * @brief Verify direct NbIotUePhy::SetCellId(cellId >= 2) after rrc->SetPhy(phy) synchronizes
+     * NbIotUeRrc servingCellId without requiring NbIotHelper::Attach(), including resetting stale
+     * RSRP and visibility state from a prior cell.
+     */
+    void VerifyDirectSetCellIdSync()
+    {
+        // Phase 2a: Direct uePhy->SetCellId(2) after SetPhy() while PHY defaulted to cellId=1.
+        {
+            SysRrcObserver rrcObs;
+            SystemTestCleanupGuard cleanup;
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            auto ueRrc = CreateObject<NbIotUeRrc>();
+            cleanup.Track(uePhy);
+            cleanup.Track(ueRrc);
+
+            NS_TEST_ASSERT_MSG_EQ(uePhy->GetCellId(), 1u, "NbIotUePhy defaults to cellId 1");
+            ueRrc->SetPhy(uePhy);
+            ueRrc->TraceConnectWithoutContext("SatelliteVisibility",
+                                              MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            ueRrc->SetCellReselectionCallback(
+                MakeCallback(&SysRrcObserver::OnReselection, &rrcObs));
+
+            // Directly retune PHY to Cell 2 without calling NbIotHelper::Attach().
+            uePhy->SetCellId(2);
+
+            // Cell 2's own first beacon arrives first -> must NOT trigger spurious reselection.
+            ueRrc->HandleBeaconUpdate(2, -92.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "Direct SetCellId(2) must not trigger spurious reselection on "
+                                  "Cell 2's first beacon");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Cell 2's first visible beacon must not emit visibility trace");
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCellId(), 2u, "UE PHY must remain on Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "Serving Cell 2 must remain visible");
+
+            // Unrelated neighbor Cell 1 visibility loss must be ignored.
+            ueRrc->HandleBeaconUpdate(1, -200.0, NbIotSib31Ntn{}, false);
+
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "Neighbor Cell 1 visibility loss must not affect Cell 2");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Neighbor Cell 1 visibility loss must emit zero traces");
+
+            // Serving Cell 2 loses visibility, then visible Cell 1 triggers handover to Cell 1.
+            ueRrc->HandleBeaconUpdate(2, -200.0, NbIotSib31Ntn{}, false);
+
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  false,
+                                  "Serving Cell 2 visibility loss must update IsSatelliteVisible");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  1u,
+                                  "SatelliteVisibility(2, false) must fire");
+            if (!rrcObs.visibilityEvents.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].cellId,
+                                      2u,
+                                      "Visibility trace must report cellId 2");
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].visible,
+                                      false,
+                                      "Visibility trace must report visible=false");
+            }
+
+            ueRrc->HandleBeaconUpdate(1, -95.0, NbIotSib31Ntn{}, true);
+
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCellId(),
+                                  1u,
+                                  "Visible Cell 1 must reselect PHY from invisible Cell 2 to 1");
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "UE must be visible after reselecting to Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  1u,
+                                  "Exactly one reselection to Cell 1 must fire");
+            if (!rrcObs.reselections.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections[0],
+                                      1u,
+                                      "Reselection target must be Cell 1");
+            }
+        }
+
+        // Phase 2b: Direct uePhy->SetCellId(3) after prior Cell 1 beacons and invisibility must
+        // reset stale Cell-1 state and prevent Cell 1 (-95 dBm) from hijacking Cell 3 (-92 dBm).
+        {
+            SysRrcObserver rrcObs;
+            SystemTestCleanupGuard cleanup;
+
+            auto uePhy = CreateObject<NbIotUePhy>();
+            auto ueRrc = CreateObject<NbIotUeRrc>();
+            cleanup.Track(uePhy);
+            cleanup.Track(ueRrc);
+
+            ueRrc->SetPhy(uePhy);
+            ueRrc->TraceConnectWithoutContext("SatelliteVisibility",
+                                              MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            ueRrc->SetCellReselectionCallback(
+                MakeCallback(&SysRrcObserver::OnReselection, &rrcObs));
+
+            // Establish prior strong RSRP and then visibility loss on Cell 1.
+            ueRrc->HandleBeaconUpdate(1, -80.0, NbIotSib31Ntn{}, true);
+            ueRrc->HandleBeaconUpdate(1, -200.0, NbIotSib31Ntn{}, false);
+            NS_TEST_ASSERT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  false,
+                                  "Precondition: Cell 1 marked invisible");
+            rrcObs.Clear();
+
+            // Retune PHY directly to Cell 3.
+            uePhy->SetCellId(3);
+
+            // Neighbor Cell 1 arrives first at -95 dBm before Cell 3's first beacon (-92 dBm).
+            ueRrc->HandleBeaconUpdate(1, -95.0, NbIotSib31Ntn{}, true);
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCellId(),
+                                  3u,
+                                  "Stale Cell 1 visibility/RSRP must not hijack UE back from "
+                                  "Cell 3 to Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "No reselection must occur when Cell 1 arrives before Cell 3");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Stale Cell 1 invisibility must not emit SatelliteVisibility on "
+                                  "Cell 1 beacon after direct SetCellId(3)");
+
+            // Serving Cell 3's first beacon arrives at -92 dBm.
+            ueRrc->HandleBeaconUpdate(3, -92.0, NbIotSib31Ntn{}, true);
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCellId(),
+                                  3u,
+                                  "UE PHY must stay on Cell 3 on its own first beacon");
+            NS_TEST_EXPECT_MSG_EQ(ueRrc->IsSatelliteVisible(),
+                                  true,
+                                  "Serving Cell 3 must be visible");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  0u,
+                                  "Cell 3's own first beacon must not trigger reselection");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Serving Cell 3's first visible beacon must emit zero "
+                                  "SatelliteVisibility traces");
+
+            // Neighbor Cell 1 becomes +20 dB stronger (-72 dBm > -92 + 6) -> reselect to Cell 1.
+            ueRrc->HandleBeaconUpdate(1, -72.0, NbIotSib31Ntn{}, true);
+            NS_TEST_EXPECT_MSG_EQ(uePhy->GetCellId(),
+                                  1u,
+                                  "Strong neighbor Cell 1 (-72 dBm) must reselect PHY from "
+                                  "Cell 3 to Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections.size(),
+                                  1u,
+                                  "Exactly one reselection callback must fire for strong Cell 1");
+            if (!rrcObs.reselections.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.reselections[0],
+                                      1u,
+                                      "Reselection target must be Cell 1");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify Sub-bug (2): when Cell 2's own first beacon arrives first, RRC must never
+     * treat the attached serving cell as a neighbor reselection or abort in-progress RA / active
+     * RRC_CONNECTED sessions (tested in single-cell GEO Transparent NTN with cellId=2 where the
+     * first beacon arrives at ~251 ms during active RA, and in an active connected Cell-2 session).
+     */
+    void VerifySingleCellCellId2FirstBeaconPreservesRaAndConnection()
+    {
+        // Phase 3a: Single-cell GEO Transparent NTN (cellId = 2) where first NPBCH arrives at
+        // ~251 ms while initial 4-step RA (Msg1 sent at t=1 ms) is in progress.
+        {
+            SysRrcObserver rrcObs;
+            SysUlSduObserver ulObs;
+            SysUlTxObserver ulTxObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer gwNodes;
+            gwNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            NbIotHelper::InstallGeoSatelliteMobility(satNodes.Get(0), 128.0, 35786.0);
+            NbIotHelper::InstallGroundGeocentricMobility(gwNodes.Get(0), 37.5, 127.0, 0.0);
+            NbIotHelper::InstallGroundGeocentricMobility(ueNodes.Get(0), 35.1, 129.0, 0.0);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureNtn(NbIotNtnPayloadMode::NTN_TRANSPARENT,
+                                 NbIotNtnOrbitType::GEO,
+                                 "Rural",
+                                 2170.0e6,
+                                 1980.0e6,
+                                 false);
+
+            Ptr<NbIotEnbNetDevice> enbDev =
+                helper->InstallTransparentNtnEnbDevice(gwNodes.Get(0), satNodes.Get(0));
+            enbDev->SetCellId(2);
+
+            NetDeviceContainer enbDevs;
+            enbDevs.Add(enbDev);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDev);
+            helper->AssignStreams(enbDevs, ueDevs, 810);
+
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enbDev);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            NS_TEST_ASSERT_MSG_EQ(ueDev->GetPhy()->GetCellId(),
+                                  2u,
+                                  "GEO NTN UE must be attached to cellId 2");
+
+            ueDev->GetMac()->SetFixedPreambleId(0);
+            ueDev->GetRrc()->TraceConnectWithoutContext(
+                "SatelliteVisibility",
+                MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            enbDev->GetMac()->SetUlSduRxCallback(MakeCallback(&SysUlSduObserver::OnUlSdu, &ulObs));
+            helper->GetUplinkChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeCallback(&SysUlTxObserver::OnTx, &ulTxObs));
+
+            // Enqueue UL SDU at t=0 so NPRACH Msg1 starts at t=1 ms (ends ~77.8 ms), well before
+            // the GEO cell's first NPBCH beacon arrives at the UE at ~251 ms.
+            Simulator::Schedule(Seconds(0.0),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueDev->GetMac(),
+                                Create<Packet>(32));
+
+            Simulator::Stop(Seconds(4.0));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Serving GEO cellId=2 first beacon at ~251 ms must not trigger "
+                                  "spurious reselection SatelliteVisibility trace");
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac()->GetTotalRaAttempts(),
+                                  1u,
+                                  "GEO cellId=2 first beacon at ~251 ms must not abort in-progress "
+                                  "RA or force a second NPRACH attempt");
+            NS_TEST_EXPECT_MSG_EQ(ulTxObs.nprachCount,
+                                  1u,
+                                  "Exactly one NPRACH preamble must be transmitted on GEO cell 2");
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac()->GetRaSuccessCount(),
+                                  1u,
+                                  "Initial RA on GEO cellId=2 must succeed once");
+            NS_TEST_EXPECT_MSG_EQ(ueDev->GetMac()->IsConnected(),
+                                  true,
+                                  "UE must finish RRC_CONNECTED on GEO cellId=2");
+            NS_TEST_EXPECT_MSG_EQ(ulObs.rxPackets,
+                                  1u,
+                                  "UL SDU must deliver cleanly on GEO cellId=2");
+            NS_TEST_EXPECT_MSG_EQ(ulObs.rxBytes, 32u, "Delivered UL SDU must equal 32 bytes");
+        }
+
+        // Phase 3b: Single-cell cellId=2 active RRC_CONNECTED session must not be torn down when
+        // Cell 2's very first NPBCH beacon arrives over the RF channel.
+        {
+            SysRrcObserver rrcObs;
+            SysDlSduObserver dlObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            auto enbMob = CreateObject<ConstantPositionMobilityModel>();
+            enbMob->SetPosition(Vector(0.0, 0.0, 25.0));
+            enbNodes.Get(0)->AggregateObject(enbMob);
+
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(300.0, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureTerrestrial(925.0e6, 880.0e6, NbIotDeploymentMode::STANDALONE);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            auto enbDev = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            enbDev->SetCellId(2);
+
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDev);
+            helper->AssignStreams(enbDevs, ueDevs, 811);
+
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enbDev);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            // Suppress t=1 ms initial beacon so Cell 2's first beacon arrives after UE connects.
+            Ptr<MultiModelSpectrumChannel> dlChannel = helper->GetDownlinkChannel();
+            enbDev->GetPhy()->SetTxChannel(nullptr);
+            Simulator::Schedule(MilliSeconds(5),
+                                &NbIotPhy::SetTxChannel,
+                                enbDev->GetPhy(),
+                                dlChannel);
+
+            ueDev->GetMac()->SetFixedPreambleId(2);
+            ueDev->GetMac()->SetDlSduRxCallback(MakeCallback(&SysDlSduObserver::OnDlSdu, &dlObs));
+            ueDev->GetRrc()->TraceConnectWithoutContext(
+                "SatelliteVisibility",
+                MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+
+            Simulator::Schedule(MilliSeconds(20),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueDev->GetMac(),
+                                Create<Packet>(20));
+
+            bool connectedBefore = false;
+            uint16_t rntiBefore = 0;
+            bool connectedAfter = false;
+            uint16_t rntiAfter = 0;
+
+            Simulator::Schedule(MilliSeconds(380), [&]() {
+                connectedBefore = ueDev->GetMac()->IsConnected();
+                rntiBefore = ueDev->GetMac()->GetRnti();
+            });
+            Simulator::Schedule(MilliSeconds(400),
+                                &NbIotEnbPhy::SendBroadcastBeacon,
+                                enbDev->GetPhy());
+            Simulator::Schedule(MilliSeconds(430), [&]() {
+                connectedAfter = ueDev->GetMac()->IsConnected();
+                rntiAfter = ueDev->GetMac()->GetRnti();
+            });
+            Simulator::Schedule(MilliSeconds(450),
+                                &NbIotEnbMac::EnqueueDlSdu,
+                                enbDev->GetMac(),
+                                ueDev->GetImsi(),
+                                Create<Packet>(44));
+
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(connectedBefore,
+                                  true,
+                                  "UE must be RRC_CONNECTED on Cell 2 before first beacon");
+            NS_TEST_EXPECT_MSG_NE(rntiBefore, 0u, "UE must hold a valid C-RNTI before first beacon");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  0u,
+                                  "Serving Cell 2's first beacon must not emit a spurious "
+                                  "reselection SatelliteVisibility trace");
+            NS_TEST_EXPECT_MSG_EQ(connectedAfter,
+                                  true,
+                                  "Serving Cell 2's first beacon must not disconnect active UE");
+            NS_TEST_EXPECT_MSG_EQ(rntiAfter,
+                                  rntiBefore,
+                                  "Serving Cell 2's first beacon must preserve active C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(dlObs.rxPackets,
+                                  1u,
+                                  "Active Cell-2 session must continue receiving DL SDUs after "
+                                  "first beacon");
+            NS_TEST_EXPECT_MSG_EQ(dlObs.rxBytes, 44u, "Delivered DL SDU must equal 44 bytes");
+        }
+    }
+
+    /**
+     * @brief End-to-end RF-channel verification over MultiModelSpectrumChannel:
+     * (4a) 2-cell terrestrial deployment where UE attached to Cell 2 receives weaker Cell 1's
+     *      beacon before stronger Cell 2's beacon (< 6 dB gap), moves next to Cell 1, reselects
+     *      PHY to Cell 1, and delivers UL traffic to Cell 1.
+     * (4b) 2-satellite LEO Regenerative NTN deployment where UE attached to Satellite 2 receives
+     *      Satellite 1's beacon before Satellite 2's beacon (< 6 dB gap), then Satellite 2 drops
+     *      below MinElevationDeg so RRC detects visibility loss and reselects PHY to Satellite 1.
+     */
+    void VerifyMultiCellAndMultiSatelliteRfReselection()
+    {
+        // Phase 4a: 2-cell Terrestrial E2E RF handover from Cell 2 to Cell 1 on moving near Cell 1.
+        {
+            SysRrcObserver rrcObs;
+            SysUlSduObserver enb1UlObs;
+            SysUlSduObserver enb2UlObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(2);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            auto enb1Mob = CreateObject<ConstantPositionMobilityModel>();
+            enb1Mob->SetPosition(Vector(0.0, 0.0, 25.0));
+            enbNodes.Get(0)->AggregateObject(enb1Mob);
+
+            auto enb2Mob = CreateObject<ConstantPositionMobilityModel>();
+            enb2Mob->SetPosition(Vector(1000.0, 0.0, 25.0));
+            enbNodes.Get(1)->AggregateObject(enb2Mob);
+
+            // Distance 580 m to Cell 1 vs 420 m to Cell 2 -> Cell 2 is ~4.9 dB stronger (< 6 dB).
+            auto ueMob = CreateObject<ConstantPositionMobilityModel>();
+            ueMob->SetPosition(Vector(580.0, 0.0, 1.5));
+            ueNodes.Get(0)->AggregateObject(ueMob);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureTerrestrial(925.0e6, 880.0e6, NbIotDeploymentMode::STANDALONE);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDevs.Get(1));
+            helper->AssignStreams(enbDevs, ueDevs, 820);
+
+            auto enb1 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto enb2 = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(1));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(enb1);
+            cleanup.Track(enb2);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            // Defer Cell 2's initial NPBCH until t=25 ms so Cell 1's real RF NPBCH at t=1 ms
+            // arrives strictly before Cell 2's real RF NPBCH without co-channel overlap.
+            enb2->GetPhy()->ReserveMacDlWindow(MilliSeconds(0), MilliSeconds(25));
+
+            ueDev->GetMac()->SetFixedPreambleId(3);
+            ueDev->GetRrc()->TraceConnectWithoutContext(
+                "SatelliteVisibility",
+                MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+            enb1->GetMac()->SetUlSduRxCallback(
+                MakeCallback(&SysUlSduObserver::OnUlSdu, &enb1UlObs));
+            enb2->GetMac()->SetUlSduRxCallback(
+                MakeCallback(&SysUlSduObserver::OnUlSdu, &enb2UlObs));
+
+            uint16_t cellIdAfterInitialBeacons = 0;
+            uint32_t visCountAfterInitialBeacons = 0;
+            uint16_t cellIdAfterMoveToCell1 = 0;
+
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                cellIdAfterInitialBeacons = ueDev->GetPhy()->GetCellId();
+                visCountAfterInitialBeacons =
+                    static_cast<uint32_t>(rrcObs.visibilityEvents.size());
+                // Move UE right next to Cell 1 (+36 dB stronger than Cell 2).
+                ueMob->SetPosition(Vector(80.0, 0.0, 1.5));
+            });
+            Simulator::Schedule(MilliSeconds(50),
+                                &NbIotEnbPhy::SendBroadcastBeacon,
+                                enb1->GetPhy());
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                cellIdAfterMoveToCell1 = ueDev->GetPhy()->GetCellId();
+            });
+            Simulator::Schedule(MilliSeconds(80),
+                                &NbIotUeMac::EnqueueUlSdu,
+                                ueDev->GetMac(),
+                                Create<Packet>(40));
+
+            Simulator::Stop(MilliSeconds(1000));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(cellIdAfterInitialBeacons,
+                                  2u,
+                                  "UE must stay on Cell 2 after weaker Cell 1 and stronger Cell 2 "
+                                  "real RF beacons");
+            NS_TEST_EXPECT_MSG_EQ(visCountAfterInitialBeacons,
+                                  0u,
+                                  "Initial multi-cell RF beacons must trigger zero visibility "
+                                  "reselection events");
+            NS_TEST_EXPECT_MSG_EQ(cellIdAfterMoveToCell1,
+                                  1u,
+                                  "Moving next to Cell 1 must reselect UE PHY to Cell 1 over real "
+                                  "RF channel");
+            NS_TEST_EXPECT_MSG_EQ(enb1UlObs.rxPackets,
+                                  1u,
+                                  "After reselecting to Cell 1, UE must deliver UL SDU to Cell 1");
+            NS_TEST_EXPECT_MSG_EQ(enb1UlObs.rxBytes, 40u, "Cell 1 UL SDU must equal 40 bytes");
+            NS_TEST_EXPECT_MSG_EQ(enb2UlObs.rxPackets,
+                                  0u,
+                                  "Old serving Cell 2 must not receive UL SDU after reselection "
+                                  "to Cell 1");
+        }
+
+        // Phase 4b: 2-satellite LEO Regenerative NTN RF-channel visibility-loss reselection from
+        // Satellite 2 (cellId=2) to visible Satellite 1 (cellId=1).
+        {
+            SysRrcObserver rrcObs;
+            SystemTestCleanupGuard cleanup;
+
+            NodeContainer satNodes;
+            satNodes.Create(2);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            // Sat 1 at 2.5 deg lon (~64 deg elev, slightly weaker), Sat 2 at zenith (90 deg elev,
+            // ~1-2 dB stronger, < 6 dB hysteresis). MinElevationDeg = 25 deg.
+            auto sat1Mob = CreateObject<GeocentricEcefMobilityModel>();
+            sat1Mob->SetGeographicPosition(Vector(0.0, 2.5, 600000.0));
+            satNodes.Get(0)->AggregateObject(sat1Mob);
+
+            auto sat2Mob = CreateObject<GeocentricEcefMobilityModel>();
+            sat2Mob->SetGeographicPosition(Vector(0.0, 0.0, 600000.0));
+            satNodes.Get(1)->AggregateObject(sat2Mob);
+
+            NbIotHelper::InstallGroundGeocentricMobility(ueNodes.Get(0), 0.0, 0.0, 0.0);
+
+            auto helper = CreateObject<NbIotHelper>();
+            helper->ConfigureNtn(NbIotNtnPayloadMode::NTN_REGENERATIVE,
+                                 NbIotNtnOrbitType::LEO,
+                                 "Rural",
+                                 2170.0e6,
+                                 1980.0e6,
+                                 false);
+            helper->SetEnbPhyAttribute("BeaconPeriod", TimeValue(Seconds(0)));
+            helper->SetNtnAttribute("MinElevationDeg", DoubleValue(25.0));
+            helper->SetNtnAttribute("OscillatorDriftPpm", DoubleValue(0.0));
+
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->Attach(ueDevs.Get(0), enbDevs.Get(1));
+            helper->AssignStreams(enbDevs, ueDevs, 821);
+
+            auto sat1Dev = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(0));
+            auto sat2Dev = DynamicCast<NbIotEnbNetDevice>(enbDevs.Get(1));
+            auto ueDev = DynamicCast<NbIotUeNetDevice>(ueDevs.Get(0));
+            cleanup.Track(sat1Dev);
+            cleanup.Track(sat2Dev);
+            cleanup.Track(ueDev);
+            cleanup.Track(helper);
+
+            // Defer Sat 2's initial NPBCH+SIB31 until t=30 ms so Sat 1's real RF beacon arrives
+            // strictly before Sat 2's real RF beacon with zero co-channel overlap.
+            sat2Dev->GetPhy()->ReserveMacDlWindow(MilliSeconds(0), MilliSeconds(30));
+
+            ueDev->GetRrc()->TraceConnectWithoutContext(
+                "SatelliteVisibility",
+                MakeCallback(&SysRrcObserver::OnVisibility, &rrcObs));
+
+            uint16_t cellIdBeforeLoss = 0;
+            bool visibleBeforeLoss = false;
+            uint32_t visEventsBeforeLoss = 0;
+            bool visibleAfterSat2Drop = true;
+            uint32_t visEventsAfterSat2Drop = 0;
+            uint16_t cellIdAfterSat1Beacon = 0;
+            bool visibleAfterSat1Beacon = false;
+
+            Simulator::Schedule(MilliSeconds(60), [&]() {
+                cellIdBeforeLoss = ueDev->GetPhy()->GetCellId();
+                visibleBeforeLoss = ueDev->GetRrc()->IsSatelliteVisible();
+                visEventsBeforeLoss = static_cast<uint32_t>(rrcObs.visibilityEvents.size());
+                // Move Sat 2 to ~17.8 deg elevation (valid >= 10 deg PLM range, < 25 deg
+                // MinElevationDeg -> visible=false).
+                sat2Mob->SetGeographicPosition(Vector(0.0, 12.0, 600000.0));
+            });
+            Simulator::Schedule(MilliSeconds(70),
+                                &NbIotEnbPhy::SendBroadcastBeacon,
+                                sat2Dev->GetPhy());
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                visibleAfterSat2Drop = ueDev->GetRrc()->IsSatelliteVisible();
+                visEventsAfterSat2Drop = static_cast<uint32_t>(rrcObs.visibilityEvents.size());
+            });
+            Simulator::Schedule(MilliSeconds(110),
+                                &NbIotEnbPhy::SendBroadcastBeacon,
+                                sat1Dev->GetPhy());
+            Simulator::Schedule(MilliSeconds(140), [&]() {
+                cellIdAfterSat1Beacon = ueDev->GetPhy()->GetCellId();
+                visibleAfterSat1Beacon = ueDev->GetRrc()->IsSatelliteVisible();
+            });
+
+            Simulator::Stop(MilliSeconds(200));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(cellIdBeforeLoss,
+                                  2u,
+                                  "UE must remain on Satellite 2 after initial Sat 1 + Sat 2 "
+                                  "NTN beacons");
+            NS_TEST_EXPECT_MSG_EQ(visibleBeforeLoss,
+                                  true,
+                                  "Satellite 2 must be marked visible prior to dropping below "
+                                  "MinElevationDeg");
+            NS_TEST_EXPECT_MSG_EQ(visEventsBeforeLoss,
+                                  0u,
+                                  "Initial Sat 1 + Sat 2 NTN beacons must emit zero visibility "
+                                  "reselection traces");
+            NS_TEST_EXPECT_MSG_EQ(visibleAfterSat2Drop,
+                                  false,
+                                  "RRC must report IsSatelliteVisible()=false when serving "
+                                  "Satellite 2 drops below MinElevationDeg");
+            NS_TEST_EXPECT_MSG_EQ(visEventsAfterSat2Drop,
+                                  1u,
+                                  "SatelliteVisibility(2, false) must fire once on Satellite 2 "
+                                  "visibility loss");
+            if (!rrcObs.visibilityEvents.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].cellId,
+                                      2u,
+                                      "First NTN visibility event must report serving cellId 2");
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[0].visible,
+                                      false,
+                                      "First NTN visibility event must report visible=false");
+            }
+            NS_TEST_EXPECT_MSG_EQ(cellIdAfterSat1Beacon,
+                                  1u,
+                                  "Visible Satellite 1 beacon must reselect UE PHY from invisible "
+                                  "Satellite 2 to Satellite 1");
+            NS_TEST_EXPECT_MSG_EQ(visibleAfterSat1Beacon,
+                                  true,
+                                  "RRC must report visible=true after reselecting to Satellite 1");
+            NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents.size(),
+                                  2u,
+                                  "Second SatelliteVisibility event must fire on reselection to "
+                                  "Satellite 1");
+            if (rrcObs.visibilityEvents.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[1].cellId,
+                                      1u,
+                                      "Second NTN visibility event must report new cellId 1");
+                NS_TEST_EXPECT_MSG_EQ(rrcObs.visibilityEvents[1].visible,
+                                      true,
+                                      "Second NTN visibility event must report visible=true");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyAttachMultiCellSplitBrainPrevention();
+        VerifyDirectSetCellIdSync();
+        VerifySingleCellCellId2FirstBeaconPreservesRaAndConnection();
+        VerifyMultiCellAndMultiSatelliteRfReselection();
+    }
+};
+
+/**
+ * @ingroup nb-iot-tests
  * @brief System integration test suite for Terrestrial NB-IoT and Rel-17 NB-IoT NTN.
  */
 class NbIotSystemTestSuite : public TestSuite
@@ -2687,6 +3752,7 @@ class NbIotSystemTestSuite : public TestSuite
         AddTestCase(new NbIotNtnGeoHarqSystemTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotNpdcchGatedNpdschTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new NbIotCrossUeControlDciIsolationTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new NbIotAttachRrcServingCellSyncTestCase(), TestCase::Duration::QUICK);
     }
 };
 
