@@ -52,6 +52,23 @@ class NbIotUeRrc : public Object
     void SetPhy(Ptr<NbIotUePhy> phy);
 
     /**
+     * @brief Set the serving cell ID and reset cached serving-cell measurements when changed.
+     *
+     * Synchronizes the bound UE PHY cell ID when present so RRC and PHY remain aligned per
+     * 3GPP TS 36.304 Sec. 5.2.3 and TS 36.331 Sec. 5.2.2.
+     *
+     * @param cellId Serving cell identifier.
+     */
+    void SetServingCellId(uint16_t cellId);
+
+    /**
+     * @brief Get the current serving cell ID (synchronized with bound UE PHY when present).
+     *
+     * @return Current serving cell identifier.
+     */
+    uint16_t GetServingCellId() const;
+
+    /**
      * @brief Get current RRC state.
      * @return NbIotRrcState.
      */
@@ -158,10 +175,16 @@ class NbIotUeRrc : public Object
     void EnterEdrxPtw();
     void EnterEdrxSleep();
 
+    /**
+     * @brief Reconcile serving cell ID and cached measurements if bound UE PHY changed cells.
+     */
+    void SyncServingCellFromPhy();
+
     Ptr<NbIotUePhy> m_phy;           ///< Bound UE PHY
     NbIotRrcState m_state;           ///< Current RRC state
     uint16_t m_servingCellId;        ///< Current serving cell ID
     double m_servingRsrpDbm;         ///< Last RSRP of serving cell
+    bool m_hasServingRsrp;           ///< True once serving cell RSRP has been measured
     bool m_satelliteVisible;         ///< Current satellite visibility
 
     bool m_psmEnabled;               ///< Enable Power Saving Mode
