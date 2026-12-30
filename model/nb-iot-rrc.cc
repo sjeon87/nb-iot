@@ -77,6 +77,7 @@ NbIotUeRrc::NbIotUeRrc()
       m_state(NbIotRrcState::RRC_IDLE),
       m_servingCellId(0),
       m_servingRsrpDbm(-200.0),
+      m_hasServingRsrp(false),
       m_satelliteVisible(true),
       m_psmEnabled(true),
       m_edrxEnabled(true),
@@ -108,10 +109,59 @@ NbIotUeRrc::DoDispose()
 void
 NbIotUeRrc::SetPhy(Ptr<NbIotUePhy> phy)
 {
+    NS_LOG_FUNCTION(this << phy);
     m_phy = phy;
     if (m_phy)
     {
         m_servingCellId = m_phy->GetCellId();
+        m_servingRsrpDbm = -200.0;
+        m_hasServingRsrp = false;
+        m_satelliteVisible = true;
+    }
+}
+
+void
+NbIotUeRrc::SetServingCellId(uint16_t cellId)
+{
+    NS_LOG_FUNCTION(this << cellId);
+    SyncServingCellFromPhy();
+    if (m_servingCellId != cellId)
+    {
+        m_servingCellId = cellId;
+        m_servingRsrpDbm = -200.0;
+        m_hasServingRsrp = false;
+        m_satelliteVisible = true;
+    }
+    if (m_phy && m_phy->GetCellId() != cellId)
+    {
+        m_phy->SetCellId(cellId);
+    }
+}
+
+uint16_t
+NbIotUeRrc::GetServingCellId() const
+{
+    if (m_phy)
+    {
+        return m_phy->GetCellId();
+    }
+    return m_servingCellId;
+}
+
+void
+NbIotUeRrc::SyncServingCellFromPhy()
+{
+    if (!m_phy)
+    {
+        return;
+    }
+    const uint16_t phyCellId = m_phy->GetCellId();
+    if (phyCellId != m_servingCellId)
+    {
+        m_servingCellId = phyCellId;
+        m_servingRsrpDbm = -200.0;
+        m_hasServingRsrp = false;
+        m_satelliteVisible = true;
     }
 }
 
@@ -305,21 +355,37 @@ NbIotUeRrc::HandleBeaconUpdate(uint16_t cellId,
                                const NbIotSib31Ntn& /* sib31 */,
                                bool visible)
 {
+    SyncServingCellFromPhy();
+
     if (m_servingCellId == 0)
     {
         m_servingCellId = cellId;
+        if (m_phy && cellId != 0 && m_phy->GetCellId() == 0)
+        {
+            m_phy->SetCellId(cellId);
+        }
     }
 
     if (cellId == m_servingCellId)
     {
-        m_servingRsrpDbm = rsrpDbm;
+        if (visible)
+        {
+            m_servingRsrpDbm = rsrpDbm;
+            m_hasServingRsrp = true;
+        }
+        else
+        {
+            m_servingRsrpDbm = -200.0;
+            m_hasServingRsrp = false;
+        }
         if (m_satelliteVisible != visible)
         {
             m_satelliteVisible = visible;
             m_visibilityTrace(cellId, visible);
         }
     }
-    else if (visible && (!m_satelliteVisible || rsrpDbm > m_servingRsrpDbm + 6.0))
+    else if (visible &&
+             (!m_satelliteVisible || (m_hasServingRsrp && rsrpDbm > m_servingRsrpDbm + 6.0)))
     {
         // Multi-satellite NTN or multi-cell reselection when serving satellite loses visibility
         // or a neighbor cell is significantly stronger (+6 dB hysteresis)
@@ -327,6 +393,7 @@ NbIotUeRrc::HandleBeaconUpdate(uint16_t cellId,
                                                      << " (RSRP " << rsrpDbm << " dBm)");
         m_servingCellId = cellId;
         m_servingRsrpDbm = rsrpDbm;
+        m_hasServingRsrp = true;
         m_satelliteVisible = true;
         if (m_phy)
         {
@@ -397,6 +464,10 @@ NbIotUeRrc::SetEdrxPtw(Time t)
 bool
 NbIotUeRrc::IsSatelliteVisible() const
 {
+    if (m_phy && m_phy->GetCellId() != m_servingCellId)
+    {
+        return true;
+    }
     return m_satelliteVisible;
 }
 

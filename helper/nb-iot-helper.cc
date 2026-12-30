@@ -450,7 +450,12 @@ NbIotHelper::Attach(Ptr<NetDevice> ueDev, Ptr<NetDevice> enbDev)
     auto enb = DynamicCast<NbIotEnbNetDevice>(enbDev);
     NS_ASSERT_MSG(ue && enb, "Attach requires NbIotUeNetDevice and NbIotEnbNetDevice");
 
-    ue->GetPhy()->SetCellId(enb->GetCellId());
+    const uint16_t cellId = enb->GetCellId();
+    ue->GetPhy()->SetCellId(cellId);
+    if (ue->GetRrc())
+    {
+        ue->GetRrc()->SetServingCellId(cellId);
+    }
     ue->GetMac()->SetCeConfigs(enb->GetMac()->GetCeConfigs());
     if (enb->GetPhy()->GetNtnModel())
     {
